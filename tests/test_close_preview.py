@@ -358,10 +358,8 @@ async def test_confirmed_preview_rereads_and_new_positions_remain_outside_scope(
 
     await dispatch(app, command_update("/status", update_id=3))
     status = capture.messages[-1][0]
-    assert "MOCK_GOLD · 2 positions" in status
-    assert status.count("BUY · 0.05 lots") == 1
-    assert status.count("BUY · 0.10 lots") == 1
-    assert "P/L: Unavailable" in status
+    assert "2 BUY positions on MOCK_GOLD · 0.15 lots" in status
+    assert "Floating Unavailable" in status
     assert "Commission:" not in status and "Swap:" not in status
 
 
@@ -418,8 +416,8 @@ async def test_group_chat_preview_is_rejected_before_provider_read(capture):
 
 @pytest.mark.asyncio
 async def test_action_button_reauthorizes_and_reports_no_eligible_without_confirmation(capture):
-    provider = MockPositionProvider(())
-    app = make_app(provider)
+    provider, simulator, _book = make_simulated_provider([])
+    app = make_app(provider, simulator=simulator)
     await dispatch(
         app,
         callback_update("status-action:close_all", user_id=222, chat_id=222, update_id=2),
@@ -452,8 +450,11 @@ async def test_basket_be_button_reads_fresh_positions_and_previews_shared_target
 
 @pytest.mark.asyncio
 async def test_basket_be_without_positions_returns_short_eligibility_message(capture):
-    provider = MockPositionProvider(())
-    app = make_app(provider)
+    provider, simulator, _book, be_provider, calculator, _store = make_basket_runtime(())
+    app = make_app(
+        provider, simulator=simulator, breakeven_provider=be_provider,
+        profit_calculator=calculator,
+    )
     await dispatch(app, callback_update("status-action:basket_be"))
     assert provider.calls == ["MOCK_GOLD"]
     assert capture.messages[-1][0] == "No eligible positions for BASKET BE."
@@ -461,34 +462,35 @@ async def test_basket_be_without_positions_returns_short_eligibility_message(cap
 
 @pytest.mark.asyncio
 async def test_wrong_user_callback_does_not_consume_preview(capture):
-    provider = MockPositionProvider([position()])
-    app = make_app(provider)
+    provider, simulator, _book = make_simulated_provider([position()])
+    app = make_app(provider, simulator=simulator)
     await dispatch(app, command_update("/close_half"))
     callback_data = confirm_data(capture)
     await dispatch(app, callback_update(callback_data, user_id=222, chat_id=222, update_id=2))
     assert provider.calls == ["MOCK_GOLD"]
     await dispatch(app, callback_update(callback_data, update_id=3))
-    assert provider.calls == ["MOCK_GOLD", "MOCK_GOLD"]
-    assert "No position was closed" in capture.messages[-1][0]
+    assert provider.calls == ["MOCK_GOLD", "MOCK_GOLD", "MOCK_GOLD"]
+    assert "CLOSE VERIFIED" in capture.messages[-1][0]
 
 
 @pytest.mark.asyncio
 async def test_wrong_chat_callback_does_not_consume_preview(capture):
-    provider = MockPositionProvider([position()])
-    app = make_app(provider)
+    provider, simulator, _book = make_simulated_provider([position()])
+    app = make_app(provider, simulator=simulator)
     await dispatch(app, command_update("/close_half"))
     callback_data = confirm_data(capture)
     await dispatch(app, callback_update(callback_data, chat_id=222, update_id=2))
     assert provider.calls == ["MOCK_GOLD"]
     await dispatch(app, callback_update(callback_data, update_id=3))
-    assert provider.calls == ["MOCK_GOLD", "MOCK_GOLD"]
-    assert "No position was closed" in capture.messages[-1][0]
+    assert provider.calls == ["MOCK_GOLD", "MOCK_GOLD", "MOCK_GOLD"]
+    assert "CLOSE VERIFIED" in capture.messages[-1][0]
 
 
 @pytest.mark.asyncio
 async def test_duplicate_ticket_snapshot_cannot_issue_preview(capture):
     provider = MockPositionProvider([position(ticket=7), position(ticket=7, volume="0.20")])
-    app = make_app(provider)
+    _book_provider, simulator, _book = make_simulated_provider([position(ticket=7)])
+    app = make_app(provider, simulator=simulator)
     await dispatch(app, command_update("/close_half"))
     assert "duplicate ticket" in capture.messages[-1][0].lower()
     assert provider.calls == ["MOCK_GOLD"]
@@ -497,9 +499,9 @@ async def test_duplicate_ticket_snapshot_cannot_issue_preview(capture):
 
 @pytest.mark.asyncio
 async def test_expired_preview_is_rejected_at_boundary_without_fresh_read(capture):
-    provider = MockPositionProvider([position()])
+    provider, simulator, _book = make_simulated_provider([position()])
     clock = FakeClock()
-    app = make_app(provider, clock)
+    app = make_app(provider, clock, simulator)
     await dispatch(app, command_update("/close_half"))
     callback_data = confirm_data(capture)
     clock.now += 60
@@ -522,14 +524,14 @@ async def test_non_simulated_provider_cannot_be_read_by_preview_handler(capture)
 
 @pytest.mark.asyncio
 async def test_duplicate_confirmation_does_not_reuse_consumed_preview(capture):
-    provider = MockPositionProvider([position()])
-    app = make_app(provider)
+    provider, simulator, _book = make_simulated_provider([position()])
+    app = make_app(provider, simulator=simulator)
     await dispatch(app, command_update("/close_half"))
     callback_data = confirm_data(capture)
     await dispatch(app, callback_update(callback_data, update_id=2))
     await dispatch(app, callback_update(callback_data, update_id=3))
     assert "already used" in capture.answers[-1][0]
-    assert provider.calls == ["MOCK_GOLD", "MOCK_GOLD"]
+    assert provider.calls == ["MOCK_GOLD", "MOCK_GOLD", "MOCK_GOLD"]
 
 
 @pytest.mark.asyncio
@@ -561,10 +563,9 @@ async def test_multiple_mock_scenario_status_close_half_and_fresh_status(capture
     initial_status = capture.messages[-1][0]
     assert provider.calls == ["MOCK_GOLD"]
     assert initial_status == (
-        "SIMULATED · MOCK_GOLD · 3 positions\n\n"
-        "BUY · 0.10 lots\nEntry: 2310.25\nSL: 2300.00 · TP: 2320.00\nP/L: 0.00\n\n"
-        "BUY · 0.25 lots\nEntry: 2305.00\nSL: 2295.00 · TP: 2325.00\nP/L: 0.00\n\n"
-        "SELL · 0.40 lots\nEntry: 2320.00\nSL: 2330.00 · TP: 2300.00\nP/L: 0.00"
+        "SIMULATED · ✅ 3 Mixed BUY/SELL positions on MOCK_GOLD · 0.75 lots · Floating +0.00 (currency unavailable)\n"
+        "Levels: SL Mixed · TP1 Mixed (3 active levels) · TP2 — · TP3 —\n"
+        "Basket breakeven: unavailable (both BUY and SELL positions are open)"
     )
 
     await dispatch(app, command_update("/close_half", update_id=3))
@@ -583,10 +584,7 @@ async def test_multiple_mock_scenario_status_close_half_and_fresh_status(capture
 
     await dispatch(app, command_update("/status", update_id=5))
     refreshed = capture.messages[-1][0]
-    assert "MOCK_GOLD · 3 positions" in refreshed
-    assert "BUY · 0.05 lots" in refreshed
-    assert "BUY · 0.12 lots" in refreshed
-    assert "SELL · 0.20 lots" in refreshed
+    assert "3 Mixed BUY/SELL positions on MOCK_GOLD · 0.37 lots" in refreshed
 
 
 @pytest.mark.asyncio
@@ -801,7 +799,7 @@ async def test_restart_after_dispatch_before_result_blocks_without_repeating(cap
     assert simulator.calls == [7]
 
     await dispatch(restarted_app, command_update("/status", update_id=4))
-    assert "BUY · 0.05 lots" in capture.messages[-1][0]
+    assert "1 BUY position on MOCK_GOLD · 0.05 lots" in capture.messages[-1][0]
 
 
 @pytest.mark.asyncio
@@ -871,8 +869,7 @@ async def test_corrupt_journal_blocks_simulated_closes_but_status_remains_availa
     assert simulator.calls == []
 
     await dispatch(app, command_update("/status", update_id=2))
-    assert "MOCK_GOLD · 1 position" in capture.messages[-1][0]
-    assert "BUY · 0.10 lots" in capture.messages[-1][0]
+    assert "1 BUY position on MOCK_GOLD · 0.1 lots" in capture.messages[-1][0]
     assert provider.calls == ["MOCK_GOLD"]
 
 
@@ -936,7 +933,7 @@ async def test_be_now_changes_only_sl_and_status_reads_verified_stop(capture):
     assert simulator.stop_calls == [(7, Decimal("2310.25"))]
 
     await dispatch(app, command_update("/status", update_id=3))
-    assert "SL: 2310.25" in capture.messages[-1][0]
+    assert "Levels: SL 2310.25" in capture.messages[-1][0]
 
 
 @pytest.mark.asyncio

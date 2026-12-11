@@ -27,7 +27,7 @@ from .mt5_provider import WindowsMT5PositionProvider
 from .mt5_analysis import MT5BrokerAnalysis
 from .mt5_execution import MT5TradeExecutor
 from .polling import process_updates
-from .status import StatusHandler, register_status_handlers
+from .status import StatusHandler, register_help_handler, register_status_handlers
 from .tp_ladder import TPLadderHandler, register_tp_ladder_handlers
 from .update_cursor import UpdateCursor
 
@@ -49,6 +49,8 @@ def build_application(
     ):
         raise ValueError("MT5 provider identity does not match the application environment")
     if executor is not None:
+        if recovery_journal is None or executor.recovery_journal is not recovery_journal:
+            raise ValueError("MT5 executor and command handlers must share a configured recovery journal")
         if executor.provider is not provider:
             raise ValueError("MT5 executor must use the application's verified position provider")
         if _write_identity(config) != _write_identity(executor.config):
@@ -84,16 +86,41 @@ def build_application(
             provider,
             action_buttons_enabled=close_handler.action_flows_enabled,
             available_actions=close_handler.available_action_names,
+            breakeven_provider=breakeven_provider,
+            profit_calculator=profit_calculator,
+            broker_analysis=broker_analysis,
         ),
     )
     register_close_preview_handlers(application, close_handler)
-    register_tp_ladder_handlers(
+    tp_handler = TPLadderHandler(
+        config, provider, rules=close_handler.rules,
+        simulator=simulator, recovery_journal=recovery_journal,
+        executor=executor,
+    )
+    register_tp_ladder_handlers(application, tp_handler)
+    mock_analysis_available = (
+        config.environment in {"local", "local-mock"}
+        and config.provider_mode == "mock"
+        and provider.is_simulated
+    )
+    register_help_handler(
         application,
-        TPLadderHandler(
-            config, provider, rules=close_handler.rules,
-            simulator=simulator, recovery_journal=recovery_journal,
-            executor=executor,
-        ),
+        config,
+        {
+            "tp": tp_handler._planning_enabled(),
+            "sl": close_handler._write_available() and (
+                close_handler.executor is not None or close_handler.action_flows_enabled
+            ),
+            "risk": broker_analysis is not None or mock_analysis_available,
+            "calc": broker_analysis is not None or mock_analysis_available,
+            "close_all": "close_all" in close_handler.available_action_names,
+            "close_third": "close_third" in close_handler.available_action_names,
+            "close_half": "close_half" in close_handler.available_action_names,
+            "be_now": "be_now" in close_handler.available_action_names,
+            "basket_be": close_handler.executor is None and close_handler.action_flows_enabled,
+            "close_30_be": close_handler.executor is None and close_handler.action_flows_enabled,
+            "close_half_be": close_handler.executor is None and close_handler.action_flows_enabled,
+        },
     )
     if broker_analysis is not None:
         register_analysis_handlers(application, BrokerAnalysisHandler(config, broker_analysis))

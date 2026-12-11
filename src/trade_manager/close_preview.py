@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import TYPE_CHECKING, Literal
 
 from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .auth import authorized_private
 from .breakeven import (
@@ -58,6 +58,9 @@ ACTION_LABELS: dict[CloseAction, str] = {
     "set_sl": "SET SL",
     "close_30_be": "30% + BE",
     "close_half_be": "50% + BE",
+}
+ACTION_TEXT_COMMANDS: dict[str, CloseAction] = {
+    label: action for action, label in ACTION_LABELS.items() if action != "set_sl"
 }
 COMMAND_ACTIONS: dict[str, CloseAction] = {
     "close_third": "close_third", "close_half": "close_half", "close_all": "close_all",
@@ -298,11 +301,15 @@ class ClosePreviewHandler:
             and self.recovery_journal is not None
             and self.breakeven_provider is not None
             and self.profit_calculator is not None
-        ) or self.executor is not None
+        ) or (
+            self.executor is not None
+            and self.recovery_journal is not None
+            and self.executor.recovery_journal is self.recovery_journal
+        )
 
     @property
     def available_action_names(self) -> frozenset[str]:
-        if self.executor is not None:
+        if self.executor is not None and self.action_flows_enabled:
             return frozenset({"close_all", "close_third", "close_half", "be_now"})
         if self.action_flows_enabled:
             return frozenset({"close_all", "close_third", "close_half", "be_now", "basket_be", "close_30_be", "close_half_be"})
@@ -423,14 +430,41 @@ class ClosePreviewHandler:
             and self.provider.is_simulated
         )
 
-    def _unavailable_action_reason(self, action: CloseAction) -> str:
+    def _unavailable_action_reason(self, action: CloseAction) -> str | None:
         if self.config.environment in {"local", "local-mock"} and not self.provider.is_simulated:
             return "Close previews are available only with the simulated provider."
+        if self.config.environment in {"local", "local-mock"} and self.config.provider_mode != "mock":
+            return "Simulated actions require TRADE_MANAGER_ENVIRONMENT=local and the mock provider."
         if self.config.environment == "prod" and not self.config.prod_writes_enabled:
             return "Production writes are disabled. No request was sent."
         if self.config.environment in {"uat", "prod"} and self.executor is None:
             return f"{ACTION_LABELS[action]} is unavailable: verified MT5 executor is not configured. No request was sent."
-        return f"{ACTION_LABELS[action]} is available only with its configured execution provider."
+        if self.executor is not None:
+            if self.recovery_journal is None or self.executor.recovery_journal is not self.recovery_journal:
+                return f"{ACTION_LABELS[action]} is unavailable: command recovery journal is not configured consistently."
+            if self.config.environment not in {"uat", "prod"}:
+                return f"{ACTION_LABELS[action]} is unavailable: MT5 writes are not supported in this environment."
+            if action in {"basket_be", "close_30_be", "close_half_be"}:
+                return (
+                    f"{ACTION_LABELS[action]} is blocked in {self.config.environment}: broker cost attribution "
+                    "and remaining-volume cost inputs have not been validated."
+                )
+            if action not in {"close_all", "close_third", "close_half", "be_now", "set_sl"}:
+                return f"{ACTION_LABELS[action]} is unavailable: this broker write is not enabled."
+            return None
+        if self.config.environment not in {"local", "local-mock"}:
+            return f"{ACTION_LABELS[action]} is unavailable with the configured provider. No request was sent."
+        if self.simulator is None or self.recovery_journal is None:
+            return f"SIMULATED {ACTION_LABELS[action]} is disabled: simulator recovery is not configured."
+        if action == "be_now" and self.breakeven_provider is None:
+            return "SIMULATED BE NOW is disabled: no quote fixture is configured."
+        if action in {"basket_be", "close_30_be", "close_half_be"} and (
+            self.breakeven_provider is None or self.profit_calculator is None
+        ):
+            return "SIMULATED BE is disabled: no approved cost/quote fixture is configured."
+        if action == "set_sl" and self.breakeven_provider is None:
+            return "SIMULATED SL is disabled: no stop/quote fixture is configured."
+        return None
 
     def _plan_mt5_action(
         self,
@@ -510,6 +544,10 @@ class ClosePreviewHandler:
                 "Usage: /be_now, /basket_be, /close_30_be, /close_half_be, /close_third, /close_half, or /close_all"
             )
             return
+        unavailable = self._unavailable_action_reason(action)
+        if unavailable is not None:
+            await message.reply_text(unavailable)
+            return
         if action == "basket_be":
             try:
                 positions = self.provider.read_positions(self.config.symbol)
@@ -530,24 +568,44 @@ class ClosePreviewHandler:
         if user is None or chat is None or not authorized_private(self.config, user.id, chat.type):
             await query.answer("Not authorized for this private request.", show_alert=True)
             return
-        if not self._write_available():
-            await query.answer("Position Actions are unavailable in this environment.", show_alert=True)
-            return
         action = _parse_action_button(query.data)
         if action is None or query.message is None:
             await query.answer("This action button is invalid or unavailable.", show_alert=True)
+            return
+        unavailable = self._unavailable_action_reason(action)
+        if unavailable is not None:
+            await query.answer("This action is unavailable in the current environment.", show_alert=True)
+            await query.message.reply_text(unavailable)
             return
         await query.answer("Building a fresh preview.")
         try:
             positions = self.provider.read_positions(self.config.symbol)
         except Exception:
-            await query.message.reply_text("SIMULATED preview unavailable: position fixture could not be read.")
+            await query.message.reply_text(
+                "Preview unavailable: fresh positions could not be read. No request was sent."
+            )
             return
         exact = tuple(position for position in positions if position.symbol == self.config.symbol)
         if not exact:
             await query.message.reply_text(f"No eligible positions for {ACTION_LABELS[action]}.")
             return
         await self._build_preview(update, action, positions=exact)
+
+    async def action_text(self, update: Update) -> None:
+        """Route an exact reply-keyboard label through the same fresh preview path."""
+
+        message, user, chat = update.effective_message, update.effective_user, update.effective_chat
+        if message is None or user is None or chat is None:
+            return
+        if not authorized_private(self.config, user.id, chat.type):
+            await message.reply_text(
+                "This action is available only to the authorized user in a private chat."
+            )
+            return
+        action = ACTION_TEXT_COMMANDS.get(message.text or "")
+        if action is None:
+            return
+        await self._build_preview(update, action)
 
     async def _build_preview(
         self,
@@ -560,14 +618,9 @@ class ClosePreviewHandler:
         message, user, chat = update.effective_message, update.effective_user, update.effective_chat
         if message is None or user is None or chat is None:
             return
-        if not self._write_available():
-            await message.reply_text(self._unavailable_action_reason(action))
-            return
-        if self.executor is not None and action in {"basket_be", "close_30_be", "close_half_be"}:
-            await message.reply_text(
-                f"{ACTION_LABELS[action]} is blocked in {self.config.environment}: broker cost attribution "
-                "and remaining-volume cost inputs have not been validated."
-            )
+        unavailable = self._unavailable_action_reason(action)
+        if unavailable is not None:
+            await message.reply_text(unavailable)
             return
         if positions is None:
             if self.simulator is not None and self.recovery_journal is not None:
@@ -575,19 +628,15 @@ class ClosePreviewHandler:
                 if blocked:
                     await message.reply_text(blocked)
                     return
-            if self.executor is None and action in {"be_now", "basket_be", "close_30_be", "close_half_be"} and (
-                self.breakeven_provider is None or self.profit_calculator is None
-            ):
-                await message.reply_text("SIMULATED BE is disabled: no approved cost/quote fixture is configured.")
-                return
             try:
                 positions = self.provider.read_positions(self.config.symbol)
             except Exception:
-                await message.reply_text("SIMULATED preview unavailable: position fixture could not be read.")
+                label = "simulated fixture" if self.executor is None else "verified broker"
+                await message.reply_text(f"Preview unavailable: {label} positions could not be read. No request was sent.")
                 return
         exact = tuple(position for position in positions if position.symbol == self.config.symbol)
         if len({position.ticket for position in exact}) != len(exact):
-            await message.reply_text("SIMULATED preview unavailable: duplicate ticket identity in position fixture.")
+            await message.reply_text("Preview unavailable: duplicate ticket identity in fresh positions. No request was sent.")
             return
         if not exact:
             await message.reply_text(f"No eligible positions for {ACTION_LABELS[action]}.")
@@ -600,24 +649,32 @@ class ClosePreviewHandler:
             if blocked:
                 await message.reply_text(blocked)
                 return
-        if self.executor is None and action in {"be_now", "basket_be", "set_sl", "close_30_be", "close_half_be"} and (
-            self.breakeven_provider is None or self.profit_calculator is None
-        ):
-            await message.reply_text("SIMULATED BE is disabled: no approved cost/quote fixture is configured.")
-            return
         try:
             if self.executor is None:
                 plans, be_plans, be_fixtures = self._plan_action(
                     action, exact, requested_price=requested_price,
                 )
             else:
-                self.rules = self.executor.volume_rules(self.config.symbol)
+                # SL-only previews do not depend on volume constraints. Avoid
+                # allowing an unrelated volume-info failure to silence /sl.
+                if action != "set_sl":
+                    self.rules = self.executor.volume_rules(self.config.symbol)
                 plans, be_plans, be_fixtures = self._plan_mt5_action(
                     action, exact, requested_price=requested_price,
                 )
-        except Exception:
+        except Exception as error:
             if action == "basket_be":
                 await message.reply_text("BASKET BE preview rejected: a required cost, quote, or symbol input is unavailable.")
+                return
+            if action == "set_sl":
+                LOGGER.error(
+                    "event=sl_preview_unavailable environment=%s error_type=%s",
+                    self.config.environment, type(error).__name__,
+                )
+                await message.reply_text(
+                    "SL preview unavailable: fresh broker quote or stop constraints could not be verified. "
+                    "No request was sent."
+                )
                 return
             raise
         if action == "basket_be" and any(not plan.eligible for plan in be_plans):
@@ -697,8 +754,9 @@ class ClosePreviewHandler:
             if blocked:
                 await self._reply(query, blocked)
                 return
-        if not self._write_available():
-            await self._reply(query, self._unavailable_action_reason(preview.action))
+        unavailable = self._unavailable_action_reason(preview.action)
+        if unavailable is not None:
+            await self._reply(query, unavailable)
             return
         try:
             current = self.provider.read_positions(preview.symbol)
@@ -751,6 +809,19 @@ class ClosePreviewHandler:
             return
         assert self.recovery_journal is not None
         action_id = hashlib.sha256(preview.token.encode("utf-8")).hexdigest()
+        if self.executor is not None:
+            try:
+                if preview.action != "set_sl":
+                    self.rules = self.executor.volume_rules(self.config.symbol)
+                current_plans, current_be_plans, _ = self._plan_mt5_action(
+                    preview.action, exact_current, requested_price=preview.requested_price,
+                )
+            except Exception:
+                await self._reply(query, "Approval invalidated: fresh broker specifications or stop checks are unavailable. No request was sent.")
+                return
+            if current_plans != preview.plans or current_be_plans != preview.be_plans:
+                await self._reply(query, "Approval invalidated: fresh volume or stop constraints changed. Request a new preview.")
+                return
         try:
             self.recovery_journal.prepare(
                 action_id=action_id,
@@ -764,27 +835,16 @@ class ClosePreviewHandler:
                 be_targets={plan.ticket: plan.target_price for plan in preview.be_plans},
             )
         except CloseCommandReplay:
-            await self._reply(query, "SIMULATED close rejected: this approved command is already recorded. No retry sent.")
+            await self._reply(query, "Action rejected: this approved command is already recorded. No retry sent.")
             return
         except CloseJournalError:
             await self._reply(
                 query,
-                "SIMULATED close blocked: recovery intent could not be durably recorded; no close was dispatched. "
+                "Action blocked: recovery intent could not be durably recorded; no request was dispatched. "
                 "STATUS remains available.",
             )
             return
         if self.executor is not None:
-            try:
-                self.rules = self.executor.volume_rules(self.config.symbol)
-                current_plans, current_be_plans, _ = self._plan_mt5_action(
-                    preview.action, exact_current, requested_price=preview.requested_price,
-                )
-            except Exception:
-                await self._reply(query, "Approval invalidated: fresh broker specifications or stop checks are unavailable. No request was sent.")
-                return
-            if current_plans != preview.plans or current_be_plans != preview.be_plans:
-                await self._reply(query, "Approval invalidated: fresh volume or stop constraints changed. Request a new preview.")
-                return
             result_lines = self._execute_mt5_batch(preview, action_id, current_by_ticket)
         elif action == "be_now":
             result_lines = await self._execute_be_now_batch(preview, action_id)
@@ -1879,6 +1939,12 @@ def register_close_preview_handlers(
             pattern=r"^status-action:(?:be_now|basket_be|close_all|close_30_be|close_half_be|close_third|close_half)$",
         )
     )
+    action_text_pattern = r"^(?:" + "|".join(
+        label.replace("+", r"\+") for label in ACTION_TEXT_COMMANDS
+    ) + r")$"
+    application.add_handler(
+        MessageHandler(filters.TEXT & filters.Regex(action_text_pattern), _close_action_text)
+    )
 
 
 async def _close_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1894,3 +1960,8 @@ async def _close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def _close_action_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     handler: ClosePreviewHandler = context.application.bot_data[CLOSE_HANDLER_KEY]
     await handler.action_button_callback(update)
+
+
+async def _close_action_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    handler: ClosePreviewHandler = context.application.bot_data[CLOSE_HANDLER_KEY]
+    await handler.action_text(update)

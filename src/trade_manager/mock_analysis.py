@@ -13,7 +13,8 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 
 from .auth import authorized_private
 from .breakeven import (
-    CostInput, ProfitCalculator, estimate_basket_pnl, solve_basket_price_for_net,
+    CostInput, ProfitCalculator, estimate_basket_pnl, estimate_stop_fill_pnl,
+    solve_basket_price_for_net,
 )
 from .config import AppConfig
 from .models import PositionProvider, PositionSnapshot
@@ -33,12 +34,14 @@ class MockAccountSnapshot:
     threshold_type: Literal["equity_percent_used_margin", "unavailable"]
     account_currency: str | None
     other_exposure_pnl: Decimal | None
+    margin_stopout_threshold: Decimal | None = None
 
 
 DEFAULT_MOCK_ACCOUNT = MockAccountSnapshot(
     current_equity=Decimal("1000"),
     used_margin=Decimal("1000"),
     margin_call_threshold=Decimal("50"),
+    margin_stopout_threshold=None,
     threshold_type="equity_percent_used_margin",
     account_currency="USD",
     other_exposure_pnl=Decimal("0"),
@@ -85,17 +88,19 @@ class MockAnalysisHandler:
             return
         positions, error = self._fresh_positions()
         if error:
-            await message.reply_text(error)
+            if "both BUY and SELL" in error:
+                await message.reply_text("Unavailable — a one-sided price estimate requires a single direction; both BUY and SELL positions are open.")
+            else:
+                await message.reply_text(error)
             return
         estimate, reason, fixtures = self._estimate(positions)
         if estimate is None:
             await message.reply_text(f"Unavailable — {reason}.")
             return
-        if estimate.current_net >= target:
+        if estimate.current_net == target:
             await message.reply_text(
-                f"{self._label()} current basket P/L: {estimate.current_net} {estimate.currency}; "
-                f"target: {target} {estimate.currency}. Target already met at {_price(estimate.current_price)}. "
-                "Mock price P/L plus configured mock commission, fee, and swap inputs; no position changed."
+                f"SIMULATED · ✅ You’re at {_money(estimate.current_net, estimate.currency)} now. The requested "
+                f"{_money(target, estimate.currency, signed=False)} target is already met at {_price(estimate.current_price)}."
             )
             return
         price, _current, reason = solve_basket_price_for_net(
@@ -105,10 +110,10 @@ class MockAnalysisHandler:
             await message.reply_text(f"Unavailable — {reason or 'no valid mock price found'}. No position changed.")
             return
         await message.reply_text(
-            f"SIMULATED /calc {self.config.symbol}: current P/L {estimate.current_net} {estimate.currency}; "
-            f"target P/L {target} {estimate.currency}; estimated price {_price(price)}. "
-            "Includes the fixture price-P/L model plus signed entry commission, fees, accrued swap, and "
-            "fictional exit commission/fee tariffs. Estimate only; no position changed."
+            f"SIMULATED · ✅ You’re at {_money(estimate.current_net, estimate.currency)} now. For "
+            f"{_money(target, estimate.currency, signed=False)}, {self.config.symbol} needs to be around "
+            f"{_price(price, tick_size=fixtures[0].tick_size)} ({_distance(price, estimate.current_price)} from "
+            f"{'Bid' if estimate.side == 'BUY' else 'Ask'}; includes signed remaining costs and configured mock exit tariffs)."
         )
 
     async def risk_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -119,62 +124,135 @@ class MockAnalysisHandler:
         if not authorized_private(self.config, user.id, chat.type):
             await message.reply_text("This command is available only to the authorized user in a private chat.")
             return
-        positions, error = self._fresh_positions()
+        positions, error = self._fresh_positions(allow_mixed=True)
         if error:
             await message.reply_text(error)
             return
-        estimate, reason, fixtures = self._estimate(positions)
-        if estimate is None:
-            await message.reply_text(f"Unavailable — {reason}.")
-            return
         account = self.account
-        if (
-            account.current_equity is None or account.used_margin is None
-            or account.margin_call_threshold is None or account.account_currency is None
-            or account.other_exposure_pnl is None
-        ):
-            await message.reply_text("Unavailable — mock account snapshot has missing equity, margin, threshold, currency, or exposure inputs.")
-            return
-        values = (account.current_equity, account.used_margin, account.margin_call_threshold, account.other_exposure_pnl)
-        if any(not value.is_finite() for value in values):
-            await message.reply_text("Unavailable — mock account snapshot contains a non-finite value.")
-            return
-        if account.threshold_type != "equity_percent_used_margin":
-            await message.reply_text("Unavailable — threshold type is not the documented equity-to-used-margin percentage.")
-            return
-        if account.account_currency != estimate.currency:
-            await message.reply_text("Unavailable — mock account and basket currencies differ.")
-            return
-        if account.used_margin <= 0 or account.margin_call_threshold <= 0:
-            await message.reply_text("Unavailable — used margin and the margin-call threshold must be positive.")
-            return
-        if account.other_exposure_pnl != 0:
-            await message.reply_text("Unavailable — nonzero other exposure is outside the mock price model.")
-            return
-        threshold_equity = account.used_margin * account.margin_call_threshold / Decimal("100")
+        risk_reason = self._risk_input_reason(account)
+        sides = {item.direction for item in positions}
+        estimate, estimate_reason, fixtures = self._estimate(positions) if len(sides) == 1 else (None, "both BUY and SELL positions are open", ())
+        protected = tuple(item for item in positions if item.stop_loss is not None)
+        no_stop_count = len(positions) - len(protected)
+        if not protected:
+            stop_fill = "Unavailable (no positions have a stop loss)"
+        else:
+            try:
+                protected_fixtures = tuple(self.breakeven_provider.read(item.ticket) for item in protected) if self.breakeven_provider else ()
+                if any(item is None or item.account_currency != account.account_currency for item in protected_fixtures):
+                    raise ValueError("stop-fill fixture currency is unavailable or mismatched")
+                value, stop_reason = estimate_stop_fill_pnl(
+                    protected,
+                    protected_fixtures,
+                    self.calculator,
+                    now=self.clock(),
+                ) if self.calculator is not None else (None, "mock profit calculator is unavailable")
+                scope = "protected positions only; " if no_stop_count else ""
+                stop_fill = f"{_money(value, account.account_currency)} ({scope}estimate at stated SL prices)" if value is not None else f"Unavailable ({scope}{stop_reason})"
+            except Exception:
+                scope = "protected positions only; " if no_stop_count else ""
+                stop_fill = f"Unavailable ({scope}required cost or quote inputs are missing)"
+
+        current_floating = _sum_floating(positions)
+        side_label = next(iter(sides)) if len(sides) == 1 else "Mixed BUY/SELL"
+        margin_level = (
+            account.current_equity / account.used_margin * Decimal("100")
+            if account.current_equity is not None and account.current_equity.is_finite()
+            and account.used_margin is not None and account.used_margin.is_finite() and account.used_margin > 0
+            else None
+        )
+        free_margin = (
+            account.current_equity - account.used_margin
+            if account.current_equity is not None and account.current_equity.is_finite()
+            and account.used_margin is not None and account.used_margin.is_finite()
+            else None
+        )
+        stopout_line = self._mock_threshold_line(
+            positions, estimate, account.margin_stopout_threshold, account,
+            "stop-out", risk_reason or estimate_reason,
+        )
+        call_line = self._mock_threshold_line(
+            positions, estimate, account.margin_call_threshold, account,
+            "margin call", risk_reason or self._call_threshold_reason(account) or estimate_reason,
+        )
+        lines = [
+            f"SIMULATED · ACCOUNT RISK · {self.config.symbol}",
+            f"{len(positions)} {side_label} {plural(len(positions), 'position')} · {_number(sum((p.volume for p in positions), Decimal('0')))} lots total",
+            f"Floating: {_money(current_floating, account.account_currency)} · Equity: {_money(account.current_equity, account.account_currency, signed=False)}",
+            f"Estimated P/L if stops fill: {stop_fill}",
+        ]
+        if no_stop_count:
+            verb = "has" if no_stop_count == 1 else "have"
+            lines.append(f"{no_stop_count} {plural(no_stop_count, 'position')} {verb} no stop loss")
+        lines.extend((
+            f"Margin level: {_number(margin_level) + '%' if margin_level is not None else 'Unavailable'} · "
+            f"Free margin: {_money(free_margin, account.account_currency, signed=False)}",
+            stopout_line,
+            call_line,
+            "Assumptions: fictional account snapshot; used margin is fixed and other exposure is zero. Stop fills may differ from stated SL prices.",
+        ))
+        await message.reply_text("\n".join(lines))
+
+    def _mock_threshold_line(self, positions, estimate, threshold, account, label, unavailable_reason):
+        currency = account.account_currency
+        if len({item.direction for item in positions}) != 1:
+            return f"Estimated {label}: Unavailable (both BUY and SELL positions are open)"
+        if unavailable_reason and unavailable_reason.startswith("risk input:"):
+            return f"Estimated {label}: Unavailable ({unavailable_reason.removeprefix('risk input: ')})"
+        if threshold is None:
+            missing = "mock margin-call threshold is unavailable" if label == "margin call" else "no verified mock stop-out threshold is configured"
+            return f"Estimated {label}: Unavailable ({missing})"
+        if not threshold.is_finite() or threshold < 0:
+            return f"Estimated {label}: Unavailable (configured threshold is invalid)"
+        if account.used_margin is None or account.current_equity is None:
+            return f"Estimated {label}: Unavailable (equity or used margin is missing)"
+        if estimate is None or self.calculator is None:
+            return f"Estimated {label}: Unavailable ({unavailable_reason or 'required inputs are missing'})"
+        threshold_equity = account.used_margin * threshold / Decimal("100")
         if account.current_equity <= threshold_equity:
-            await message.reply_text(
-                f"SIMULATED /risk: account is already at or beyond the margin-call threshold "
-                f"({account.current_equity} {estimate.currency} equity; threshold {threshold_equity} {estimate.currency}). "
-                "This is not a stop-out threshold."
-            )
-            return
+            return f"Estimated {label}: Account already at or beyond threshold ({_money(threshold_equity, currency, signed=False)} equity)"
         target_net = estimate.current_net + threshold_equity - account.current_equity
-        price, _current, reason = solve_basket_price_for_net(
-            positions, fixtures, self.calculator, target_net, now=self.clock(),
+        price, _, reason = solve_basket_price_for_net(
+            positions, self._fixtures(positions), self.calculator, target_net, now=self.clock(),
         )
         if price is None:
-            await message.reply_text(f"Unavailable — {reason or 'no valid margin-call price found'}.")
-            return
-        await message.reply_text(
-            f"SIMULATED /risk {self.config.symbol}: estimated margin-call price {_price(price)}. "
-            f"Mock equity {account.current_equity} {estimate.currency}, used margin {account.used_margin} "
-            f"{estimate.currency}, threshold {account.margin_call_threshold}% equity/used-margin. "
-            "Assumptions: only this exact-symbol basket changes with price; used margin stays fixed; other exposure is explicitly zero; "
-            "fixture P/L includes configured mock costs. This is not a stop-out estimate and changes no position."
-        )
+            return f"Estimated {label}: Unavailable ({reason or 'no valid price solution'})"
+        distance = _distance(price, estimate.current_price)
+        quote_side = "Bid" if estimate.side == "BUY" else "Ask"
+        fixture = self.breakeven_provider.read(positions[0].ticket) if self.breakeven_provider else None
+        return f"Estimated {label}: {_price(price, tick_size=fixture.tick_size if fixture else None)} ({distance} from {quote_side})"
 
-    def _fresh_positions(self) -> tuple[tuple[PositionSnapshot, ...], str | None]:
+    @staticmethod
+    def _risk_input_reason(account: MockAccountSnapshot) -> str | None:
+        required = (
+            account.current_equity, account.used_margin, account.account_currency,
+            account.other_exposure_pnl,
+        )
+        if any(value is None for value in required):
+            return "risk input: mock account snapshot has missing required equity, margin, currency, or exposure inputs"
+        numbers = (
+            account.current_equity, account.used_margin, account.other_exposure_pnl,
+        )
+        if any(not value.is_finite() for value in numbers if value is not None):
+            return "risk input: mock account snapshot contains a non-finite value"
+        if account.threshold_type != "equity_percent_used_margin":
+            return "risk input: threshold type is unsupported"
+        if account.used_margin is None or account.used_margin <= 0:
+            return "risk input: used margin must be positive"
+        if account.other_exposure_pnl != 0:
+            return "risk input: nonzero other exposure is outside the mock price model"
+        return None
+
+    @staticmethod
+    def _call_threshold_reason(account: MockAccountSnapshot) -> str | None:
+        threshold = account.margin_call_threshold
+        if threshold is None:
+            return "risk input: mock margin-call threshold is unavailable"
+        if not threshold.is_finite() or threshold <= 0:
+            return "risk input: mock margin-call threshold is invalid"
+        return None
+
+    def _fresh_positions(self, *, allow_mixed: bool = False) -> tuple[tuple[PositionSnapshot, ...], str | None]:
         if (
             self.config.environment not in {"local", "local-mock"}
             or self.config.provider_mode != "mock"
@@ -192,7 +270,7 @@ class MockAnalysisHandler:
             return (), f"No open positions for {self.config.symbol}."
         if len({position.ticket for position in positions}) != len(positions):
             return (), "Unavailable — duplicate position tickets were returned by the mock provider."
-        if len({position.direction for position in positions}) > 1:
+        if not allow_mixed and len({position.direction for position in positions}) > 1:
             return (), "Action could not be performed: both BUY and SELL positions are open."
         return positions, None
 
@@ -243,7 +321,7 @@ class BrokerAnalysisHandler:
                 await message.reply_text(f"No open positions for {self.config.symbol}.")
                 return
             if len({item.direction for item in positions}) != 1:
-                await message.reply_text("Action could not be performed: both BUY and SELL positions are open.")
+                await message.reply_text("Unavailable — a one-sided price estimate requires a single direction; both BUY and SELL positions are open.")
                 return
             side = positions[0].direction
             current_quote = snapshot.bid if side == "BUY" else snapshot.ask
@@ -253,19 +331,20 @@ class BrokerAnalysisHandler:
                 return
             if current_total == target:
                 await message.reply_text(
-                    f"{self.config.environment.upper()} /calc {self.config.symbol}: current estimated P/L "
-                    f"{current_total} {snapshot.account_currency}; target {target} {snapshot.account_currency}; "
-                    f"target already met at {current_quote}. Uses MT5 order_calc_profit plus known current swap; "
-                    "commission and fees are excluded. Estimate only; no position changed."
+                    f"✅ You’re at {_money(current_total, snapshot.account_currency)} now. The requested "
+                    f"{_money(target, snapshot.account_currency, signed=False)} target is already met at {current_quote}; "
+                    "known swap included, commission and fees excluded."
                 )
                 return
             price = _solve_broker_price(self.analyzer, positions, target, side, snapshot.tick_size, current_quote)
             quote_side = "Bid" if side == "BUY" else "Ask"
+            current_delta = price - current_quote
+            direction = "up" if current_delta > 0 else "down" if current_delta < 0 else "at current price"
+            distance = "at current price" if current_delta == 0 else f"{_number(abs(current_delta))} price units {direction}"
             await message.reply_text(
-                f"{self.config.environment.upper()} /calc {self.config.symbol}: current estimated P/L "
-                f"{current_total} {snapshot.account_currency}; target {target} {snapshot.account_currency}; "
-                f"estimated {quote_side} {price}. Uses MT5 order_calc_profit in account currency plus known "
-                "current swap; commission and fees are excluded. Estimate only; no position changed."
+                f"✅ You’re at {_money(current_total, snapshot.account_currency)} now. For "
+                f"{_money(target, snapshot.account_currency, signed=False)}, {self.config.symbol} needs to be around "
+                f"{_price(price, tick_size=snapshot.tick_size)} ({distance}, {quote_side}); known swap included, commission and fees excluded."
             )
         except MT5AnalysisUnavailable as error:
             await message.reply_text(f"Unavailable — {error}.")
@@ -287,26 +366,64 @@ class BrokerAnalysisHandler:
         except MT5AnalysisUnavailable as error:
             await message.reply_text(f"Unavailable — {error}.")
             return
+        positions = snapshot.positions
+        if not positions:
+            await message.reply_text(f"No open positions for {self.config.symbol}.")
+            return
+        sides = {position.direction for position in positions}
+        side = next(iter(sides)) if len(sides) == 1 else "Mixed BUY/SELL"
+        floating = _sum_floating(positions)
+        total_lots = sum((position.volume for position in positions), Decimal("0"))
+        no_stop = sum(position.stop_loss is None for position in positions)
+        if no_stop == len(positions):
+            stop_fill = "Unavailable (no positions have a stop loss)"
+        elif no_stop:
+            stop_fill = "Unavailable (protected positions only; broker commission/fee inputs are not attributable to the protected remainder)"
+        else:
+            stop_fill = "Unavailable (broker commission/fee inputs are not attributable to the protected remainder)"
+        if snapshot.margin_level is None:
+            margin_level = "Unavailable"
+        else:
+            margin_level = f"{_number(snapshot.margin_level)}%"
+        if snapshot.free_margin is None:
+            free_margin = "Unavailable"
+        else:
+            free_margin = _money(snapshot.free_margin, snapshot.account_currency, signed=False)
+
+        if snapshot.margin_stopout_level is None or snapshot.margin_call_mode not in {"percent", "money"}:
+            stopout_threshold = "Unavailable (broker stop-out threshold is missing)"
+        elif snapshot.margin_call_mode == "percent":
+            stopout_threshold = f"{_number(snapshot.margin_stopout_level)}% of used margin"
+        else:
+            stopout_threshold = f"{_money(snapshot.margin_stopout_level, snapshot.account_currency, signed=False)} equity"
         if snapshot.margin_call_mode not in {"percent", "money"}:
-            await message.reply_text("Unavailable — broker margin-call threshold mode is unsupported or unavailable.")
-            return
-        threshold = (
-            f"{snapshot.margin_call_level}% of used margin"
-            if snapshot.margin_call_mode == "percent"
-            else f"{snapshot.margin_call_level} {snapshot.account_currency} equity"
-        )
-        if snapshot.risk_unavailable_reason:
-            await message.reply_text(
-                f"{self.config.environment.upper()} /risk {self.config.symbol}: broker margin-call threshold "
-                f"{threshold}; current equity {snapshot.equity} {snapshot.account_currency}, used margin "
-                f"{snapshot.used_margin} {snapshot.account_currency}. Unavailable — "
-                f"{snapshot.risk_unavailable_reason}. This is not stop-out; no position changed."
-            )
-            return
-        await message.reply_text(
-            f"Unavailable — broker threshold is {threshold}, but future used margin/equity behavior for the "
-            "existing exposure has not been validated. No stop-out estimate is substituted."
-        )
+            call_threshold = "Unavailable (broker margin-call threshold is missing)"
+        elif snapshot.margin_call_mode == "percent":
+            call_threshold = f"{_number(snapshot.margin_call_level)}% of used margin"
+        else:
+            call_threshold = f"{_money(snapshot.margin_call_level, snapshot.account_currency, signed=False)} equity"
+        if len(sides) > 1:
+            stopout = "Unavailable (both BUY and SELL positions are open)"
+            call = "Unavailable (both BUY and SELL positions are open)"
+        else:
+            reason = snapshot.risk_unavailable_reason or "future margin behavior is not validated"
+            stopout = f"Unavailable ({reason})"
+            call = f"Unavailable ({reason})"
+
+        lines = [
+            f"{self.config.environment.upper()} · ACCOUNT RISK · {self.config.symbol}",
+            f"{len(positions)} {side} {plural(len(positions), 'position')} · {_number(total_lots)} lots total",
+            f"Floating: {_money(floating, snapshot.account_currency)} · Equity: {_money(snapshot.equity, snapshot.account_currency, signed=False)}",
+            f"Estimated P/L if stops fill: {stop_fill} (actual fills may differ from stated SL prices)",
+        ]
+        if no_stop:
+            lines.append(f"{no_stop} {plural(no_stop, 'position')} have no stop loss")
+        lines.extend((
+            f"Margin level: {margin_level} · Free margin: {free_margin}",
+            f"Estimated stop-out: {stopout} · Broker threshold: {stopout_threshold}",
+            f"Estimated margin call: {call} · Broker threshold: {call_threshold}",
+        ))
+        await message.reply_text("\n".join(lines))
 
 
 def _broker_total(analyzer: MT5BrokerAnalysis, positions: tuple[PositionSnapshot, ...], price: Decimal) -> Decimal | None:
@@ -367,5 +484,43 @@ async def _risk_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await context.application.bot_data["mock_analysis_handler"].risk_command(update, context)
 
 
-def _price(value: Decimal) -> str:
-    return format(value.quantize(Decimal("0.01")), "f")
+def _price(value: Decimal, *, tick_size: Decimal | None = None) -> str:
+    places = 2
+    if tick_size is not None and tick_size.is_finite() and tick_size > 0:
+        places = max(0, -tick_size.normalize().as_tuple().exponent)
+    quantum = Decimal("1").scaleb(-places)
+    return format(value.quantize(quantum), f".{places}f")
+
+
+def _number(value: Decimal) -> str:
+    if not value.is_finite():
+        return "Unavailable"
+    return format(value.normalize(), "f") if value else "0"
+
+
+def _money(value: Decimal | None, currency: str | None, *, signed: bool = True) -> str:
+    if value is None or not value.is_finite():
+        return "Unavailable"
+    amount = abs(value).quantize(Decimal("0.01"))
+    sign = ("−" if value < 0 else "+") if signed else ("−" if value < 0 else "")
+    symbol = "$" if currency == "USD" else f"{currency} " if currency else ""
+    suffix = "" if currency else " (currency unavailable)"
+    return f"{sign}{symbol}{amount}{suffix}"
+
+
+def _distance(target: Decimal, current: Decimal) -> str:
+    difference = target - current
+    direction = "up" if difference > 0 else "down" if difference < 0 else "at current price"
+    if difference == 0:
+        return direction
+    return f"{_number(abs(difference))} price units {direction}"
+
+
+def _sum_floating(positions: tuple[PositionSnapshot, ...]) -> Decimal | None:
+    if any(item.floating_pl is None or not item.floating_pl.is_finite() for item in positions):
+        return None
+    return sum((item.floating_pl for item in positions), Decimal("0"))
+
+
+def plural(count: int, singular: str) -> str:
+    return singular if count == 1 else f"{singular}s"

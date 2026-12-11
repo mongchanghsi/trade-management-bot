@@ -123,7 +123,7 @@ class LadderPlan:
 class LadderWizard:
     user_id: int
     chat_id: int
-    targets: tuple[Decimal, Decimal, Decimal] | None = None
+    targets: tuple[Decimal, ...] | None = None
     ticket: int | None = None
     expires_at: float = 0.0
     mode: str = "single"
@@ -159,10 +159,11 @@ class BatchTPPreview:
     side: str
     symbol: str
     split: tuple[int, int, int]
-    targets: tuple[Decimal, Decimal, Decimal]
+    weights: tuple[Decimal, ...]
+    targets: tuple[Decimal, ...]
     total_volume: Decimal
-    requested_volumes: tuple[Decimal, Decimal, Decimal]
-    assigned_volumes: tuple[Decimal, Decimal, Decimal]
+    requested_volumes: tuple[Decimal, ...]
+    assigned_volumes: tuple[Decimal, ...]
     assignments: tuple[BatchTicketPlan, ...]
     ineligible: tuple[BatchIneligible, ...]
     expires_at: float
@@ -217,29 +218,18 @@ class TPLadderHandler:
         if not self._authorized(user.id, chat.type):
             await message.reply_text("This command is available only to the authorized user in a private chat.")
             return
+        if not context.args:
+            await message.reply_text(
+                "Usage: /tp <TP1> [TP2 ... TPN]\nExample: /tp 2320.00 2330.00\n"
+                "Send between 1 and the number of eligible open positions target prices."
+            )
+            return
         if not self._planning_enabled():
             await message.reply_text("TP batch is unavailable: no configured plan provider and executor. No request was sent.")
             return
-        if not context.args:
-            try:
-                positions = self._fresh_positions()
-            except Exception:
-                await message.reply_text("Positions are unavailable.")
-                return
-            if not positions:
-                await message.reply_text("No exact-symbol positions are open.")
-                return
-            sides = {position.direction for position in positions if position.direction in {"BUY", "SELL"}}
-            if len(sides) > 1:
-                await message.reply_text("Action could not be performed: both BUY and SELL positions are open.")
-                return
-            await message.reply_text(
-                "Choose a mock TP plan type.", reply_markup=_mode_keyboard()
-            )
-            return
         targets = _parse_targets(context.args)
         if targets is None:
-            await message.reply_text("Usage: /tp <TP1> <TP2> <TP3>\nExample: /tp 2320.00 2330.00 2340.00")
+            await message.reply_text("Usage: /tp <TP1> [TP2 ... TPN]\nExample: /tp 2320.00 2330.00")
             return
         await self._start_batch_assignment(user.id, chat.id, message, targets)
 
@@ -255,7 +245,7 @@ class TPLadderHandler:
         except SettingsStoreError:
             await message.reply_text("Settings are unavailable because the saved state could not be read safely.")
             return
-        targets = _parse_targets(context.args) if context.args else None
+        targets = _parse_three_targets(context.args) if context.args else None
         if context.args and targets is None:
             await message.reply_text("Usage: /tp_single <TP1> <TP2> <TP3>\nExample: /tp_single 2320.00 2330.00 2340.00")
             return
@@ -346,7 +336,8 @@ class TPLadderHandler:
             )
             if query.message is not None:
                 await query.message.reply_text(
-                    "Batch TP assignment: enter TP1 TP2 TP3 prices. Example: 2320.00 2330.00 2340.00",
+                    "Batch TP assignment: enter 1 to N target prices, where N is the eligible ticket count. "
+                    "Example: 2320.00 2330.00",
                     reply_markup=_cancel_keyboard("tp-ladder:cancel"),
                 )
             return
@@ -407,14 +398,14 @@ class TPLadderHandler:
             if wizard.mode == "batch" and wizard.targets is None:
                 targets = _parse_targets((message.text or "").split())
                 if targets is None:
-                    await message.reply_text("Enter exactly three positive target prices: TP1 TP2 TP3. Example: 2320.00 2330.00 2340.00. Use Cancel to stop.", reply_markup=_cancel_keyboard("tp-ladder:cancel"))
+                    await message.reply_text("Enter one or more positive target prices, up to the eligible ticket count. Example: 2320.00 2330.00. Use Cancel to stop.", reply_markup=_cancel_keyboard("tp-ladder:cancel"))
                     return
                 wizard.targets = targets
                 await self._build_batch_assignment(message, user.id, chat.id, wizard)
                 return
             if wizard.mode != "single" or wizard.ticket is None:
                 return
-            targets = _parse_targets((message.text or "").split())
+            targets = _parse_three_targets((message.text or "").split())
             if targets is None:
                 await message.reply_text("Enter exactly three positive target prices: TP1 TP2 TP3. Example: 2320.00 2330.00 2340.00. Use Cancel to stop.", reply_markup=_cancel_keyboard("tp-ladder:cancel"))
                 return
@@ -422,7 +413,7 @@ class TPLadderHandler:
             await self._make_preview(message, user.id, chat.id, wizard)
 
     async def _start_wizard(self, user_id: int, chat_id: int, message: object,
-                            targets: tuple[Decimal, Decimal, Decimal] | None,
+                            targets: tuple[Decimal, ...] | None,
                             split: tuple[int, int, int]) -> None:
         if not self._mock_enabled():
             await message.reply_text("TP LADDER is available only for local simulated positions.")
@@ -458,7 +449,7 @@ class TPLadderHandler:
         user_id: int,
         chat_id: int,
         message: object,
-        targets: tuple[Decimal, Decimal, Decimal],
+        targets: tuple[Decimal, ...],
     ) -> None:
         if not self._planning_enabled():
             await message.reply_text("Batch TP assignment is unavailable in this environment.")
@@ -525,15 +516,8 @@ class TPLadderHandler:
             return
         targets = wizard.targets
         if targets is None:
-            await message.reply_text("Three target prices are required. Start a fresh /tp batch.")
+            await message.reply_text("Enter at least one target price. Start a fresh /tp batch.")
             return
-        try:
-            _validate_target_order(side, targets)
-        except ValueError as error:
-            self._wizards.pop((user_id, chat_id), None)
-            await message.reply_text(f"Batch TP preview declined: {error}. No plan was created.")
-            return
-
         if self.executor is not None:
             try:
                 self.rules = self.executor.volume_rules(self.config.symbol)
@@ -542,14 +526,38 @@ class TPLadderHandler:
                 return
 
         eligible, ineligible = _eligible_batch_positions(
-            positions, side, targets, self.rules, allow_ea=self.executor is not None,
+            positions, side, self.rules, allow_ea=self.executor is not None,
         )
+        if len(targets) > len(eligible):
+            count = len(eligible)
+            self._wizards.pop((user_id, chat_id), None)
+            await message.reply_text(
+                f"There are {count} eligible open positions for {side}. Use between 1 and {count} prices: "
+                "/tp <TP1> [TP2 ... TPN]."
+            )
+            return
         if not eligible:
             self._wizards.pop((user_id, chat_id), None)
             await message.reply_text(_no_eligible_text(ineligible))
             return
+        try:
+            _validate_target_order(side, targets)
+        except ValueError as error:
+            self._wizards.pop((user_id, chat_id), None)
+            await message.reply_text(f"Batch TP preview declined: {error}. No plan was created.")
+            return
+        for position in eligible:
+            try:
+                _validate_targets(position, targets)
+            except ValueError as error:
+                self._wizards.pop((user_id, chat_id), None)
+                await message.reply_text(
+                    f"Batch TP preview declined for ticket {position.ticket}: {error}. No plan was created."
+                )
+                return
+        weights = _target_weights(len(targets), split)
         if self.executor is not None:
-            target_indexes, _ = assign_whole_tickets(eligible, split)
+            target_indexes, _ = assign_whole_tickets(eligible, weights)
             invalid = None
             for position, target_index in zip(eligible, target_indexes):
                 reason = self.executor.validate_take_profit_context(
@@ -564,14 +572,14 @@ class TPLadderHandler:
                 )
                 return
         try:
-            target_indexes, assigned_volumes = assign_whole_tickets(eligible, split)
+            target_indexes, assigned_volumes = assign_whole_tickets(eligible, weights)
         except ValueError as error:
             self._wizards.pop((user_id, chat_id), None)
             await message.reply_text(f"Batch TP preview declined: {error}. No plan was created.")
             return
 
         total_volume = sum((position.volume for position in eligible), Decimal("0"))
-        requested_volumes = tuple(total_volume * Decimal(pct) / Decimal(100) for pct in split)
+        requested_volumes = tuple(total_volume * weight / Decimal(100) for weight in weights)
         assignments = tuple(
             BatchTicketPlan(
                 ticket=position.ticket,
@@ -596,6 +604,7 @@ class TPLadderHandler:
             side=side,
             symbol=self.config.symbol,
             split=split,
+            weights=weights,
             targets=targets,
             total_volume=total_volume,
             requested_volumes=requested_volumes,
@@ -993,6 +1002,8 @@ class TPLadderHandler:
             return True
         if self.executor is None or self.config.environment not in {"uat", "prod"}:
             return False
+        if self.recovery_journal is None or self.executor.recovery_journal is not self.recovery_journal:
+            return False
         return self.config.environment == "uat" or self.config.prod_writes_enabled
 
     @staticmethod
@@ -1002,29 +1013,38 @@ class TPLadderHandler:
 
 def assign_whole_tickets(
     positions: tuple[PositionSnapshot, ...],
-    split: tuple[int, int, int],
-) -> tuple[tuple[int, ...], tuple[Decimal, Decimal, Decimal]]:
-    """Minimize total absolute lot deviation; ties prefer lower tickets then TP1/2/3."""
+    split: tuple[int | Decimal, ...],
+) -> tuple[tuple[int, ...], tuple[Decimal, ...]]:
+    """Assign every ticket to one nonempty target group with deterministic L1 minimization."""
 
     if not positions:
         raise ValueError("no eligible tickets are available for assignment")
-    if len(split) != 3 or any(value <= 0 for value in split) or sum(split) != 100:
-        raise ValueError("saved split is invalid")
+    if not split or len(split) > len(positions):
+        raise ValueError("each target needs at least one eligible ticket")
+    try:
+        weights = tuple(Decimal(value) for value in split)
+    except (InvalidOperation, ValueError, TypeError) as error:
+        raise ValueError("target weights are invalid") from error
+    if any(not value.is_finite() or value <= 0 for value in weights) or sum(weights) != 100:
+        raise ValueError("target weights must be positive and total 100")
     ordered = tuple(sorted(positions, key=lambda item: item.ticket))
     total = sum((position.volume for position in ordered), Decimal("0"))
-    # DP state is (TP1 lots, TP2 lots) -> lexicographically first ticket assignment.
-    states: dict[tuple[Decimal, Decimal], tuple[int, ...]] = {
-        (Decimal("0"), Decimal("0")): ()
+    target_count = len(weights)
+    full_mask = (1 << target_count) - 1
+    zero_volumes = tuple(Decimal("0") for _ in weights)
+    # State retains target lots and non-empty groups. Lexicographic assignment
+    # order breaks equal-cost ties by ticket then lower target number.
+    states: dict[tuple[tuple[Decimal, ...], int], tuple[int, ...]] = {
+        (zero_volumes, 0): ()
     }
     for position in ordered:
-        next_states: dict[tuple[Decimal, Decimal], tuple[int, ...]] = {}
-        for (tp1, tp2), assigned in states.items():
-            candidates = (
-                ((tp1 + position.volume, tp2), assigned + (0,)),
-                ((tp1, tp2 + position.volume), assigned + (1,)),
-                ((tp1, tp2), assigned + (2,)),
-            )
-            for state, assignment in candidates:
+        next_states: dict[tuple[tuple[Decimal, ...], int], tuple[int, ...]] = {}
+        for (volumes, mask), assigned in states.items():
+            for target_index in range(target_count):
+                updated = list(volumes)
+                updated[target_index] += position.volume
+                state = (tuple(updated), mask | (1 << target_index))
+                assignment = assigned + (target_index,)
                 prior = next_states.get(state)
                 if prior is None or assignment < prior:
                     next_states[state] = assignment
@@ -1032,12 +1052,13 @@ def assign_whole_tickets(
                 raise ValueError("ticket allocation is too large to solve safely in this mock flow")
         states = next_states
 
-    requested = tuple(total * Decimal(pct) / Decimal(100) for pct in split)
+    requested = tuple(total * weight / Decimal(100) for weight in weights)
     best_assignment: tuple[int, ...] | None = None
-    best_volumes: tuple[Decimal, Decimal, Decimal] | None = None
+    best_volumes: tuple[Decimal, ...] | None = None
     best_key: tuple[Decimal, tuple[int, ...]] | None = None
-    for (tp1, tp2), assignment in states.items():
-        volumes = (tp1, tp2, total - tp1 - tp2)
+    for (volumes, mask), assignment in states.items():
+        if mask != full_mask:
+            continue
         difference = sum(
             (abs(actual - desired) for actual, desired in zip(volumes, requested)),
             Decimal("0"),
@@ -1049,10 +1070,26 @@ def assign_whole_tickets(
     return best_assignment, best_volumes
 
 
+def _target_weights(target_count: int, saved_split: tuple[int, int, int]) -> tuple[Decimal, ...]:
+    if target_count < 1:
+        raise ValueError("at least one target price is required")
+    if target_count == 1:
+        return (Decimal("100"),)
+    if target_count == 2:
+        first_two_total = Decimal(saved_split[0] + saved_split[1])
+        first = Decimal(saved_split[0]) * Decimal(100) / first_two_total
+        return (first, Decimal(100) - first)
+    if target_count == 3:
+        return tuple(Decimal(value) for value in saved_split)
+    equal = Decimal(100) / Decimal(target_count)
+    return tuple(equal for _ in range(target_count - 1)) + (
+        Decimal(100) - equal * Decimal(target_count - 1),
+    )
+
+
 def _eligible_batch_positions(
     positions: tuple[PositionSnapshot, ...],
     side: str,
-    targets: tuple[Decimal, Decimal, Decimal],
     rules: VolumeRules,
     *, allow_ea: bool = False,
 ) -> tuple[tuple[PositionSnapshot, ...], tuple[BatchIneligible, ...]]:
@@ -1086,10 +1123,6 @@ def _eligible_batch_positions(
             reason = "current TP is invalid"
         elif position.current_price is None or not position.current_price.is_finite() or position.current_price <= 0:
             reason = "fresh mock quote unavailable"
-        elif side == "BUY" and position.current_price >= targets[0]:
-            reason = "BUY targets are not above this ticket's fresh mock quote"
-        elif side == "SELL" and position.current_price <= targets[0]:
-            reason = "SELL targets are not below this ticket's fresh mock quote"
         if reason is None:
             eligible.append(position)
         else:
@@ -1099,12 +1132,12 @@ def _eligible_batch_positions(
     return tuple(eligible), tuple(ineligible)
 
 
-def _validate_target_order(side: str, targets: tuple[Decimal, Decimal, Decimal]) -> None:
-    if any(not price.is_finite() or price <= 0 for price in targets):
+def _validate_target_order(side: str, targets: tuple[Decimal, ...]) -> None:
+    if not targets or any(not price.is_finite() or price <= 0 for price in targets):
         raise ValueError("target prices must be finite and positive")
-    if side == "BUY" and not targets[0] < targets[1] < targets[2]:
+    if side == "BUY" and any(left >= right for left, right in zip(targets, targets[1:])):
         raise ValueError("BUY targets must be strictly increasing")
-    if side == "SELL" and not targets[0] > targets[1] > targets[2]:
+    if side == "SELL" and any(left <= right for left, right in zip(targets, targets[1:])):
         raise ValueError("SELL targets must be strictly decreasing")
     if side not in {"BUY", "SELL"}:
         raise ValueError("select BUY or SELL")
@@ -1150,6 +1183,9 @@ def _format_batch_preview(preview: BatchTPPreview) -> str:
         f"Environment: {preview.environment}",
         f"{preview.symbol} · {preview.side} · {_fmt(preview.total_volume)} eligible lots",
         f"Saved split: TP1 {preview.split[0]}% · TP2 {preview.split[1]}% · TP3 {preview.split[2]}%",
+        "Requested target weights: " + " · ".join(
+            f"TP{index + 1} {_fmt_pct(weight)}%" for index, weight in enumerate(preview.weights)
+        ),
         "Confirmed tickets: " + ", ".join(str(item.ticket) for item in preview.assignments),
     ]
     exact_split = True
@@ -1161,7 +1197,7 @@ def _format_batch_preview(preview: BatchTPPreview) -> str:
         matched = delta == 0
         exact_split = exact_split and matched
         lines.append(
-            f"\nTP{index + 1} · { _fmt(target) } · requested {preview.split[index]}% "
+            f"\nTP{index + 1} · { _fmt(target) } · requested {_fmt_pct(preview.weights[index])}% "
             f"({_fmt(requested)} lots) · assigned {_fmt(assigned)} lots "
             f"({ _fmt_pct(actual_pct) }%) · difference {_fmt(delta)} lots"
         )
@@ -1269,30 +1305,37 @@ def _parse_split(values: list[str]) -> tuple[int, int, int] | None:
     return parsed  # type: ignore[return-value]
 
 
-def _parse_targets(values: list[str]) -> tuple[Decimal, Decimal, Decimal] | None:
-    if len(values) != 3:
+def _parse_targets(values: list[str]) -> tuple[Decimal, ...] | None:
+    if not values:
         return None
     try:
         targets = tuple(Decimal(value) for value in values)
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):
         return None
     if any(not value.is_finite() or value <= 0 for value in targets):
         return None
-    return targets  # type: ignore[return-value]
+    return targets
 
 
-def _validate_targets(position: PositionSnapshot, targets: tuple[Decimal, Decimal, Decimal] | None) -> None:
+def _parse_three_targets(values: list[str]) -> tuple[Decimal, Decimal, Decimal] | None:
+    targets = _parse_targets(values)
+    if targets is None or len(targets) != 3:
+        return None
+    return targets[0], targets[1], targets[2]
+
+
+def _validate_targets(position: PositionSnapshot, targets: tuple[Decimal, ...] | None) -> None:
     if targets is None:
-        raise ValueError("three target prices are required")
+        raise ValueError("at least one target price is required")
     quote = position.current_price
     if not quote.is_finite() or quote <= 0:
-        raise ValueError("fresh mock quote is invalid")
+        raise ValueError("fresh quote is invalid")
     if position.direction == "BUY":
-        if not (quote < targets[0] < targets[1] < targets[2]):
-            raise ValueError("BUY targets must be strictly increasing and above the fresh mock quote")
+        if any(target <= quote for target in targets):
+            raise ValueError("BUY targets must be above the fresh quote")
     elif position.direction == "SELL":
-        if not (quote > targets[0] > targets[1] > targets[2] > 0):
-            raise ValueError("SELL targets must be strictly decreasing and below the fresh mock quote")
+        if any(target >= quote for target in targets):
+            raise ValueError("SELL targets must be below the fresh quote")
     else:
         raise ValueError("selected position side is invalid")
 

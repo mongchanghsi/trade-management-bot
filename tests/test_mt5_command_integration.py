@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -140,7 +141,7 @@ async def test_confirmed_uat_tp_batch_changes_only_previewed_ticket_and_preserve
     app = build_application(config, provider, recovery_journal=journal, executor=executor)
     capture, command, callback, dispatch = _make_updates(app, monkeypatch)
 
-    await dispatch(command("/tp 2320 2330 2340", 1))
+    await dispatch(command("/tp 2320", 1))
     preview, markup = capture.messages[-1]
     assert "SIMULATED" not in preview
     assert "98765" in preview and "SL 2300.0 unchanged" in preview
@@ -154,6 +155,336 @@ async def test_confirmed_uat_tp_batch_changes_only_previewed_ticket_and_preserve
     assert binding.sent[0]["sl"] == 2300.0
     assert binding.position.tp == 2320.0
     assert "TP VERIFIED" in capture.messages[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_uat_sl_3730_one_buy_previews_then_updates_only_after_confirmation(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    binding.position.price_open = 3734.88
+    binding.position.price_current = 3734.90
+    binding.position.sl = 0.0
+    binding.position.tp = 3740.00
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(bid=3734.90, ask=3735.00, time=1000)
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/sl 3730", 1))
+    preview, markup = capture.messages[-1]
+    assert "SL" in preview and "3730" in preview and "98765" in preview
+    assert binding.sent == []
+
+    def fail_unused_volume_metadata(*_args, **_kwargs):
+        raise RuntimeError("volume metadata is irrelevant to SL")
+
+    executor.volume_rules = fail_unused_volume_metadata
+    approve = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(approve, 2))
+
+    assert len(binding.sent) == 1
+    assert binding.sent[0]["action"] == binding.TRADE_ACTION_SLTP
+    assert binding.sent[0]["position"] == 98765
+    assert binding.sent[0]["sl"] == 3730.0
+    assert binding.sent[0]["tp"] == 3740.0
+    assert "VERIFIED SL" in capture.messages[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_uat_sl_confirmation_preflight_failure_does_not_leave_journal_blocked(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/sl 2305", 1))
+    _preview, markup = capture.messages[-1]
+    assert binding.sent == []
+    original_validate = executor.validate_stop_context
+    executor.validate_stop_context = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        RuntimeError("confirmation-time quote preflight failure")
+    )
+    approve = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(approve, 2))
+    assert "fresh broker specifications or stop checks are unavailable" in capture.messages[-1][0]
+    assert binding.sent == []
+    assert journal.block_message is None
+    assert journal._data["commands"] == {}
+
+    executor.validate_stop_context = original_validate
+    await dispatch(command("/sl 2305", 3))
+    assert "current SL" in capture.messages[-1][0]
+    assert capture.messages[-1][1] is not None
+    assert binding.sent == []
+
+
+@pytest.mark.asyncio
+async def test_uat_sl_preflight_exception_returns_reply_and_never_dispatches(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+
+    def fail_preflight(*_args, **_kwargs):
+        raise RuntimeError("synthetic broker preflight fault")
+
+    executor.validate_stop_context = fail_preflight
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/sl 2305", 1))
+    assert "SL preview unavailable" in capture.messages[-1][0]
+    assert "No request was sent" in capture.messages[-1][0]
+    assert binding.sent == []
+
+
+@pytest.mark.asyncio
+async def test_uat_sl_invalid_stop_and_disabled_writes_are_explicit(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/sl 2400", 1))
+    assert "No eligible positions" in capture.messages[-1][0]
+    assert "stop distance" in capture.messages[-1][0].lower()
+    assert binding.sent == []
+
+    prod = replace(config, environment="prod", prod_writes_enabled=False)
+    provider.config = prod
+    prod_provider = WindowsMT5PositionProvider(prod, binding)
+    prod_app = build_application(prod, prod_provider, recovery_journal=journal)
+    capture2, command2, _callback2, dispatch2 = _make_updates(prod_app, monkeypatch)
+    await dispatch2(command2("/sl 2305", 2))
+    assert "writes are disabled" in capture2.messages[-1][0].lower()
+    assert binding.sent == []
+
+
+@pytest.mark.asyncio
+async def test_uat_sl_previews_and_confirms_all_eligible_tickets_preserving_each_tp(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    _add_uat_positions(binding, (0.30,))
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/sl 2305", 1))
+    preview, markup = capture.messages[-1]
+    assert "Ticket 98765" in preview and "Ticket 98766" in preview
+    assert binding.sent == []
+    approve = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(approve, 2))
+    assert {request["position"] for request in binding.sent} == {98765, 98766}
+    assert len(binding.sent) == 2
+    assert all(request["action"] == binding.TRADE_ACTION_SLTP for request in binding.sent)
+    assert all(request["sl"] == 2305.0 for request in binding.sent)
+    take_profit_by_ticket = {request["position"]: request["tp"] for request in binding.sent}
+    assert take_profit_by_ticket == {98765: 2320.0, 98766: 2325.0}
+    assert "VERIFIED SL" in capture.messages[-1][0]
+
+
+def _add_uat_positions(binding, volumes):
+    binding.extra_positions = [
+        replace_raw_position(
+            binding.position,
+            ticket=98765 + index,
+            identifier=45678 + index,
+            volume=float(volume),
+            price_open=2310.0 + index,
+            price_current=2312.5,
+            sl=2300.0,
+            tp=2325.0,
+        )
+        for index, volume in enumerate(volumes, start=1)
+    ]
+
+
+async def _confirm_latest_batch(capture, callback, dispatch):
+    preview, markup = capture.messages[-1]
+    assert "BATCH TP ASSIGNMENT PREVIEW" in preview
+    assert markup is not None
+    confirm = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(confirm, 90))
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_supports_one_target_for_one_position_and_two_positions(tmp_path, monkeypatch):
+    for index, volumes in enumerate(((1.0,), (0.50, 0.30))):
+        case_dir = tmp_path / str(index)
+        case_dir.mkdir()
+        config, provider, binding, executor, journal = _setup(case_dir)
+        config = replace(config, user_settings_path=case_dir / "settings.json")
+        provider.config = config
+        executor.config = config
+        executor.provider = provider
+        if len(volumes) > 1:
+            _add_uat_positions(binding, volumes[1:])
+            binding.position.volume = volumes[0]
+        app = build_application(config, provider, recovery_journal=journal, executor=executor)
+        capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+        await dispatch(command("/tp 2320", 1))
+        preview, _markup = capture.messages[-1]
+        assert "TP1" in preview and "requested 100%" in preview
+        assert binding.sent == []
+        await _confirm_latest_batch(capture, callback, dispatch)
+        expected_tickets = {98765} if len(volumes) == 1 else {98765, 98766}
+        sent_tickets = {request["position"] for request in binding.sent}
+        assert sent_tickets == expected_tickets
+        assert len(binding.sent) == len(expected_tickets)
+        assert all(request["sl"] == 2300.0 for request in binding.sent)
+        assert all(request["tp"] == 2320.0 for request in binding.sent)
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_two_targets_normalizes_saved_weights_and_stale_approval_is_rejected(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    binding.position.volume = 0.50
+    _add_uat_positions(binding, (0.30,))
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/tp 2320 2330", 1))
+    preview, markup = capture.messages[-1]
+    assert "TP1 62.5% · TP2 37.5%" in preview
+    assert "requested 62.5%" in preview and "requested 37.5%" in preview
+    token = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm").rsplit(":", 1)[1]
+    plan = app.bot_data["tp_ladder_handler"]._batch_pending[token]
+    assert plan.requested_volumes == (Decimal("0.500"), Decimal("0.300"))
+    binding.position.volume = 0.40
+    approve = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(approve, 2))
+    assert binding.sent == []
+    assert "confirmation rejected" in capture.messages[-1][0].lower()
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_two_target_assignment_dispatches_only_after_confirmation(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    binding.position.volume = 0.50
+    _add_uat_positions(binding, (0.30,))
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/tp 2320 2330", 1))
+    preview, markup = capture.messages[-1]
+    assert "TP1 62.5% · TP2 37.5%" in preview
+    assert binding.sent == []
+    confirm = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(confirm, 2))
+    assert len(binding.sent) == 2
+    assert {request["position"] for request in binding.sent} == {98765, 98766}
+    assert all(request["action"] == binding.TRADE_ACTION_SLTP for request in binding.sent)
+    assert all(request["sl"] == 2300.0 for request in binding.sent)
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_three_targets_use_saved_split_and_four_targets_use_equal_weights(tmp_path, monkeypatch):
+    for index, (volumes, targets, expected_weights) in enumerate((
+        ((0.50, 0.20, 0.30), ("2320", "2330", "2340"), ("50%", "20%", "30%")),
+        ((0.10, 0.10, 0.10, 0.10), ("2320", "2330", "2340", "2350"), ("25%", "25%", "25%", "25%")),
+    )):
+        case_dir = tmp_path / str(index)
+        case_dir.mkdir()
+        config, provider, binding, executor, journal = _setup(case_dir)
+        config = replace(config, user_settings_path=case_dir / "settings.json")
+        provider.config = config
+        executor.config = config
+        executor.provider = provider
+        binding.position.volume = volumes[0]
+        _add_uat_positions(binding, volumes[1:])
+        app = build_application(config, provider, recovery_journal=journal, executor=executor)
+        handler = app.bot_data["tp_ladder_handler"]
+        if len(targets) == 3:
+            handler.settings.set(1, (50, 20, 30))
+        capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+        await dispatch(command("/tp " + " ".join(targets), 1))
+        preview, _markup = capture.messages[-1]
+        for weight in expected_weights:
+            assert weight in preview
+        assert binding.sent == []
+        await _confirm_latest_batch(capture, callback, dispatch)
+        assert len(binding.sent) == len(targets)
+        assert {request["position"] for request in binding.sent} == {
+            98765 + offset for offset in range(len(targets))
+        }
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_rejects_too_many_targets_with_eligible_count(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    _add_uat_positions(binding, (0.30,))
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/tp 2320 2330 2340", 1))
+    assert "There are 2 eligible open positions" in capture.messages[-1][0]
+    assert "valid open positions target prices" not in capture.messages[-1][0]
+    assert capture.messages[-1][1] is None
+    assert binding.sent == []
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_ticket_opened_after_preview_stays_outside_approved_batch(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    binding.position.volume = 0.50
+    _add_uat_positions(binding, (0.30,))
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/tp 2320", 1))
+    _preview, markup = capture.messages[-1]
+    assert binding.sent == []
+    new_position = replace_raw_position(
+        binding.position, ticket=98999, identifier=45999, volume=0.20,
+        price_open=2311.0, price_current=2312.5, sl=2300.0, tp=2325.0,
+    )
+    binding.extra_positions.append(new_position)
+    confirm = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(confirm, 2))
+    assert {request["position"] for request in binding.sent} == {98765, 98766}
+    assert all(request["tp"] == 2320.0 for request in binding.sent)
+    assert new_position.tp == 2325.0
+
+
+@pytest.mark.asyncio
+async def test_uat_reply_action_when_executor_unavailable_replies_without_read_or_write(tmp_path, monkeypatch):
+    config, provider, binding, _executor, journal = _setup(tmp_path)
+    reads = 0
+    original_positions_get = binding.positions_get
+
+    def count_positions_get(*, symbol: str):
+        nonlocal reads
+        reads += 1
+        return original_positions_get(symbol=symbol)
+
+    binding.positions_get = count_positions_get
+    app = build_application(config, provider, recovery_journal=journal)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("CLOSE ALL", 1))
+    assert "unavailable" in capture.messages[-1][0].lower()
+    assert binding.sent == []
+    assert reads == 0
 
 
 @pytest.mark.asyncio
@@ -314,6 +645,16 @@ def test_application_factory_rejects_live_bound_provider_under_uat_identity(tmp_
     provider.config = live_config
     with pytest.raises(ValueError, match="provider identity"):
         MT5TradeExecutor(config, provider, binding, journal)
+    assert binding.sent == []
+
+
+def test_application_factory_rejects_missing_or_mismatched_executor_journal(tmp_path):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    with pytest.raises(ValueError, match="share a configured recovery journal"):
+        build_application(config, provider, executor=executor)
+    other_journal = CloseRecoveryJournal(tmp_path / "other-journal.json")
+    with pytest.raises(ValueError, match="share a configured recovery journal"):
+        build_application(config, provider, recovery_journal=other_journal, executor=executor)
     assert binding.sent == []
 
 

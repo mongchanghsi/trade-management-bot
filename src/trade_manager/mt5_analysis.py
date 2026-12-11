@@ -34,8 +34,11 @@ class BrokerAnalysisSnapshot:
     account_currency: str
     equity: Decimal
     used_margin: Decimal
+    free_margin: Decimal | None
+    margin_level: Decimal | None
     margin_call_mode: str
     margin_call_level: Decimal
+    margin_stopout_level: Decimal | None
     other_position_count: int
     active_order_count: int
 
@@ -136,6 +139,9 @@ class MT5BrokerAnalysis:
             binding = self._binding()
             mode_raw = _strict_int_field(account, "margin_so_mode")
             call_level = _decimal_field(account, "margin_so_call")
+            stopout_level = _optional_decimal_field(account, "margin_so_so")
+            free_margin = _optional_decimal_field(account, "margin_free")
+            margin_level = _optional_decimal_field(account, "margin_level")
             if mode_raw == getattr(binding, "ACCOUNT_STOPOUT_MODE_PERCENT", object()):
                 margin_call_mode = "percent"
             elif mode_raw == getattr(binding, "ACCOUNT_STOPOUT_MODE_MONEY", object()):
@@ -174,8 +180,11 @@ class MT5BrokerAnalysis:
                 account_currency=currency.strip(),
                 equity=equity,
                 used_margin=used_margin,
+                free_margin=free_margin,
+                margin_level=margin_level,
                 margin_call_mode=margin_call_mode,
                 margin_call_level=call_level,
+                margin_stopout_level=stopout_level,
                 other_position_count=len(others),
                 active_order_count=len(raw_orders),
             )
@@ -271,6 +280,17 @@ def _decimal_field(record: Any, field: str) -> Decimal:
     except AttributeError as error:
         raise MT5AnalysisUnavailable(f"MT5 {field} is unavailable") from error
     return _decimal(value)
+
+
+def _optional_decimal_field(record: Any, field: str) -> Decimal | None:
+    value = getattr(record, field, None)
+    if value is None:
+        return None
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return result if result.is_finite() else None
 
 
 def _strict_int_field(record: Any, field: str) -> int:

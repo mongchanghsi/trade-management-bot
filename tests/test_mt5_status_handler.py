@@ -134,7 +134,7 @@ async def _dispatch(app, update: Update) -> None:
 @pytest.mark.parametrize(
     ("read_result", "expected_fragment"),
     [
-        ("populated", "BUY · 0.1 lots"),
+        ("populated", "1 BUY position on XAUUSD.demo · 0.1 lots"),
         ("empty", "XAUUSD.demo · 0 positions"),
         ("failed", "Positions are unavailable"),
     ],
@@ -174,3 +174,101 @@ async def test_uat_status_uses_verified_mt5_read_without_executor_or_writes(
     assert app.bot_data["close_preview_handler"].executor is None
     assert "order_send" not in binding.calls
     assert "order_check" not in binding.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expected_sides", "expected_count"),
+    [
+        ("sell_only", ("SELL",), 1),
+        ("mixed", ("BUY", "SELL"), 2),
+        ("mobile_sell_and_desktop_buy", ("BUY", "SELL"), 2),
+        ("missing_identifier", ("SELL",), 1),
+        ("missing_origin_reason", ("SELL",), 1),
+    ],
+)
+async def test_uat_status_displays_sell_positions_independent_of_write_eligibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_sides: tuple[str, ...],
+    expected_count: int,
+) -> None:
+    output: list[str] = []
+
+    async def capture(_message: Message, text: str, **_kwargs: Any) -> None:
+        output.append(text)
+
+    monkeypatch.setattr(Message, "reply_text", capture)
+    config = _config(tmp_path)
+    terminal = config.mt5_terminal_exe.parent
+    sell = SimpleNamespace(
+        ticket=30303, identifier=40404, reason=FakeStatusMT5Binding.POSITION_REASON_MOBILE,
+        symbol=config.symbol, type=FakeStatusMT5Binding.POSITION_TYPE_SELL, volume=0.25,
+        price_open=2315.0, price_current=2312.5, sl=2325.0, tp=2300.0, profit=0.0, swap=0.0,
+    )
+    desktop_buy = SimpleNamespace(
+        ticket=50505, identifier=60606, reason=FakeStatusMT5Binding.POSITION_REASON_CLIENT,
+        symbol=config.symbol, type=FakeStatusMT5Binding.POSITION_TYPE_BUY, volume=0.10,
+        price_open=2310.0, price_current=2312.5, sl=2300.0, tp=2320.0, profit=1.0, swap=0.0,
+    )
+    ea_buy = SimpleNamespace(
+        ticket=90909, identifier=10010, reason=FakeStatusMT5Binding.POSITION_REASON_EXPERT,
+        symbol=config.symbol, type=FakeStatusMT5Binding.POSITION_TYPE_BUY, volume=0.10,
+        price_open=2310.0, price_current=2312.5, sl=2300.0, tp=2320.0, profit=1.0, swap=0.0,
+    )
+    if case == "sell_only":
+        raw: tuple[Any, ...] = (sell,)
+    elif case == "mixed":
+        raw = (ea_buy, sell)
+    elif case == "mobile_sell_and_desktop_buy":
+        raw = (desktop_buy, sell)
+    elif case == "missing_identifier":
+        # Stable identifier is write/reconciliation metadata, not a STATUS filter.
+        raw = (SimpleNamespace(
+            ticket=70707,
+            reason=FakeStatusMT5Binding.POSITION_REASON_CLIENT,
+            symbol=config.symbol, type=FakeStatusMT5Binding.POSITION_TYPE_SELL, volume=0.25,
+            price_open=2315.0, price_current=2312.5, profit=0.0, swap=0.0,
+        ),)
+    else:
+        # Unknown origin disables mutation eligibility but must remain visible in STATUS.
+        raw = (SimpleNamespace(
+            ticket=70707, identifier=80808,
+            symbol=config.symbol, type=FakeStatusMT5Binding.POSITION_TYPE_SELL, volume=0.25,
+            price_open=2315.0, price_current=2312.5, profit=0.0, swap=0.0,
+        ),)
+    binding = FakeStatusMT5Binding(terminal, config.mt5_expected_data_path, raw)
+    provider = WindowsMT5PositionProvider(config, binding)
+    app = build_application(config, provider)
+    app.bot._bot_user = User(id=999, first_name="SyntheticBot", is_bot=True, username="syntheticbot")
+
+    await _dispatch(app, _update(app))
+
+    assert len(output) == 1
+    if len(expected_sides) > 1:
+        assert f"{expected_count} Mixed BUY/SELL positions on {config.symbol}" in output[0]
+    else:
+        side = expected_sides[0]
+        count_label = "position" if expected_count == 1 else "positions"
+        assert f"{expected_count} {side} {count_label} on {config.symbol}" in output[0]
+    assert "SIMULATED" not in output[0]
+    assert "No open positions." not in output[0]
+    assert binding.calls.count("positions_get") == 1
+    assert app.bot_data["close_preview_handler"].executor is None
+    assert config.prod_writes_enabled is False
+
+    positions = provider.read_positions(config.symbol)
+    if case == "sell_only":
+        assert positions[0].direction == "SELL"
+        assert positions[0].origin == "manual"
+    if case == "mobile_sell_and_desktop_buy":
+        assert {(p.direction, p.origin) for p in positions} == {
+            ("SELL", "manual"), ("BUY", "manual"),
+        }
+    if case == "missing_identifier":
+        assert positions[0].position_id is None
+        assert positions[0].origin == "manual"
+    if case == "missing_origin_reason":
+        assert positions[0].position_id == 80808
+        assert positions[0].origin == "ambiguous"

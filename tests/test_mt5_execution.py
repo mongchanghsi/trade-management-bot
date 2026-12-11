@@ -136,6 +136,17 @@ def _prepare_stop(journal: CloseRecoveryJournal, position: Any, action: str = "s
     return action_id
 
 
+def test_sl_and_tp_preflight_reject_crossed_market_quote(tmp_path):
+    _, _provider, binding, executor, _journal = _setup(tmp_path)
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(bid=2313.0, ask=2312.9, time=1000)
+
+    with pytest.raises(PositionProviderUnavailable, match="crossed"):
+        executor.validate_stop_context("XAUUSD.demo", "BUY", Decimal("2300"))
+    with pytest.raises(PositionProviderUnavailable, match="crossed"):
+        executor.validate_take_profit_context("XAUUSD.demo", "BUY", Decimal("2320"))
+    assert binding.sent == []
+
+
 def test_ticket_close_is_reduction_only_and_correlated_with_deal_and_fresh_position(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]

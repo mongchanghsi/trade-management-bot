@@ -35,11 +35,13 @@ def capture(monkeypatch):
     return result
 
 
-def position(ticket=7, side="BUY", entry="100", volume="1", price="101"):
+def position(ticket=7, side="BUY", entry="100", volume="1", price="101", stop=None, target=None, floating="0"):
     return PositionSnapshot(
         ticket=ticket, symbol="MOCK_GOLD", direction=side,
         volume=Decimal(volume), entry_price=Decimal(entry), current_price=Decimal(price),
-        stop_loss=None, take_profit=None, floating_pl=Decimal("0"),
+        stop_loss=Decimal(stop) if stop is not None else None,
+        take_profit=Decimal(target) if target is not None else None,
+        floating_pl=Decimal(floating),
         commission=None, swap=None, position_id=ticket + 1000, origin="manual",
     )
 
@@ -109,8 +111,7 @@ async def test_calc_estimates_positive_target_for_inferred_side(capture, side, t
     app, provider = app_for((pos,))
     await dispatch(app, command(f"/calc {target}"))
     text = capture.messages[-1]
-    assert f"current P/L 100 USD; target P/L {target} USD; estimated price {expected}" in text
-    assert "entry commission, fees, accrued swap, and fictional exit commission/fee tariffs" in text
+    assert f"You’re at +$100.00 now. For $200.00, MOCK_GOLD needs to be around {expected}" in text
     assert provider.calls == ["MOCK_GOLD"]
 
 
@@ -119,16 +120,24 @@ async def test_calc_supports_negative_target_and_does_not_change_positions(captu
     pos = position(price="99")
     app, provider = app_for((pos,))
     await dispatch(app, command("/calc -50"))
-    assert "target P/L -50 USD; estimated price 99.50" in capture.messages[-1]
+    assert "You’re at −$100.00 now. For −$50.00, MOCK_GOLD needs to be around 99.50" in capture.messages[-1]
     assert provider._positions == (pos,)
     assert provider.calls == ["MOCK_GOLD"]
 
 
 @pytest.mark.asyncio
+async def test_calc_solves_negative_target_below_current_instead_of_calling_it_met(capture):
+    app, _provider = app_for((position(price="101"),))
+    await dispatch(app, command("/calc -100"))
+    assert "You’re at +$100.00 now. For −$100.00, MOCK_GOLD needs to be around 99.00" in capture.messages[-1]
+    assert "2 price units down" in capture.messages[-1]
+
+
+@pytest.mark.asyncio
 async def test_calc_reports_target_already_met_and_missing_costs(capture):
     app, _provider = app_for((position(),))
-    await dispatch(app, command("/calc -100"))
-    assert "Target already met" in capture.messages[-1]
+    await dispatch(app, command("/calc 100"))
+    assert "requested $100.00 target is already met" in capture.messages[-1]
     handler = app.bot_data["mock_analysis_handler"]
     fixture = handler.breakeven_provider._store.read(7)
     handler.breakeven_provider._store._snapshots[7] = replace(
@@ -143,9 +152,10 @@ async def test_calc_reports_target_already_met_and_missing_costs(capture):
 async def test_calc_and_risk_reject_mixed_sides_without_picker(capture):
     app, provider = app_for((position(ticket=1), position(ticket=2, side="SELL")))
     await dispatch(app, command("/calc 20"))
-    assert capture.messages[-1] == "Action could not be performed: both BUY and SELL positions are open."
+    assert capture.messages[-1].startswith("Unavailable — a one-sided price estimate requires a single direction")
     await dispatch(app, command("/risk", update_id=2))
-    assert capture.messages[-1] == "Action could not be performed: both BUY and SELL positions are open."
+    assert "2 Mixed BUY/SELL positions" in capture.messages[-1]
+    assert "Estimated stop-out: Unavailable (both BUY and SELL positions are open)" in capture.messages[-1]
     assert provider.calls == ["MOCK_GOLD", "MOCK_GOLD"]
 
 
@@ -175,10 +185,12 @@ async def test_risk_reports_price_and_explicit_margin_call_assumptions(capture):
     app, _provider = app_for((position(),))
     await dispatch(app, command("/risk"))
     result = capture.messages[-1]
-    assert "estimated margin-call price 96.00" in result
-    assert "used margin 1000 USD, threshold 50% equity/used-margin" in result
-    assert "other exposure is explicitly zero" in result
-    assert "not a stop-out estimate" in result
+    assert "SIMULATED · ACCOUNT RISK · MOCK_GOLD" in result
+    assert "1 BUY position · 1 lots total" in result
+    assert "Margin level: 100% · Free margin: $0.00" in result
+    assert "Estimated stop-out: Unavailable (no verified mock stop-out threshold is configured)" in result
+    assert "Estimated margin call: 96.00 (5 price units down from Bid)" in result
+    assert "used margin is fixed and other exposure is zero" in result
 
 
 @pytest.mark.asyncio
@@ -187,11 +199,12 @@ async def test_risk_missing_inputs_and_already_reached_threshold(capture):
     analysis = app.bot_data["mock_analysis_handler"]
     analysis.account = replace(DEFAULT_MOCK_ACCOUNT, used_margin=None)
     await dispatch(app, command("/risk"))
-    assert "Unavailable — mock account snapshot has missing" in capture.messages[-1]
+    assert "Margin level: Unavailable" in capture.messages[-1]
+    assert "Estimated margin call: Unavailable (mock account snapshot has missing" in capture.messages[-1]
     analysis.account = replace(DEFAULT_MOCK_ACCOUNT, current_equity=Decimal("500"))
     await dispatch(app, command("/risk", update_id=2))
-    assert "already at or beyond the margin-call threshold" in capture.messages[-1]
-    assert "not a stop-out threshold" in capture.messages[-1]
+    assert "Estimated margin call: Account already at or beyond threshold" in capture.messages[-1]
+    assert "Estimated stop-out:" in capture.messages[-1]
 
 
 @pytest.mark.asyncio
@@ -200,7 +213,42 @@ async def test_risk_declines_unmodeled_other_exposure(capture):
     handler = app.bot_data["mock_analysis_handler"]
     handler.account = replace(DEFAULT_MOCK_ACCOUNT, other_exposure_pnl=Decimal("1"))
     await dispatch(app, command("/risk"))
-    assert "Unavailable — nonzero other exposure is outside the mock price model." == capture.messages[-1]
+    assert "Estimated margin call: Unavailable (nonzero other exposure is outside the mock price model)" in capture.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_risk_stop_fill_estimate_uses_protected_positions_and_reports_missing_stops(capture):
+    app, _provider = app_for((
+        position(ticket=1, stop="99", floating="-1.00"),
+        position(ticket=2, stop=None, floating="0.25"),
+    ))
+    await dispatch(app, command("/risk"))
+    output = capture.messages[-1]
+    assert "Estimated P/L if stops fill: −$100.00 (protected positions only; estimate at stated SL prices)" in output
+    assert "1 position has no stop loss" in output
+
+
+@pytest.mark.asyncio
+async def test_risk_all_positions_without_sl_reports_stop_fill_unavailable(capture):
+    app, _provider = app_for((position(stop=None),))
+    await dispatch(app, command("/risk"))
+    assert "Estimated P/L if stops fill: Unavailable (no positions have a stop loss)" in capture.messages[-1]
+    assert "1 position has no stop loss" in capture.messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_valid_stopout_projection_is_independent_of_missing_margin_call_threshold(capture):
+    app, _provider = app_for((position(),))
+    handler = app.bot_data["mock_analysis_handler"]
+    handler.account = replace(
+        DEFAULT_MOCK_ACCOUNT,
+        margin_call_threshold=None,
+        margin_stopout_threshold=Decimal("20"),
+    )
+    await dispatch(app, command("/risk"))
+    result = capture.messages[-1]
+    assert "Estimated stop-out: 93.00 (8 price units down from Bid)" in result
+    assert "Estimated margin call: Unavailable (mock margin-call threshold is unavailable)" in result
 
 
 @pytest.mark.asyncio

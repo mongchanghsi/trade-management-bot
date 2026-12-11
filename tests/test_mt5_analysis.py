@@ -58,8 +58,11 @@ class FakeAnalysisBinding:
             currency="USD",
             equity=10020.0,
             margin=1000.0,
+            margin_free=9020.0,
+            margin_level=1002.0,
             margin_so_mode=self.ACCOUNT_STOPOUT_MODE_PERCENT,
             margin_so_call=50.0,
+            margin_so_so=30.0,
         )
 
     @staticmethod
@@ -177,8 +180,11 @@ def test_snapshot_maps_configured_symbol_and_reports_account_wide_exposure(tmp_p
     assert snapshot.account_currency == "USD"
     assert snapshot.equity == Decimal("10020.0")
     assert snapshot.used_margin == Decimal("1000.0")
+    assert snapshot.free_margin == Decimal("9020.0")
+    assert snapshot.margin_level == Decimal("1002.0")
     assert snapshot.margin_call_mode == "percent"
     assert snapshot.margin_call_level == Decimal("50.0")
+    assert snapshot.margin_stopout_level == Decimal("30.0")
     assert snapshot.other_position_count == 1
     assert snapshot.active_order_count == 1
     assert snapshot.risk_unavailable_reason == "the account has open positions outside the configured symbol"
@@ -332,8 +338,45 @@ async def test_normal_application_factory_routes_uat_calc_to_broker_calculation(
 
     assert expected in messages[0]
     assert "order_calc_profit" in binding.calls
-    assert "commission and fees are excluded" in messages[0]
+    assert "price units" in messages[0]
+    assert "known swap included, commission and fees excluded" in messages[0]
     assert not {"order_send", "order_check"} & set(binding.calls)
+
+
+@pytest.mark.asyncio
+async def test_broker_calc_preserves_three_decimal_tick_precision(tmp_path, monkeypatch):
+    analysis, provider, binding = _make_analysis(tmp_path)
+    binding.symbol.trade_tick_size = 0.001
+    binding.symbol.point = 0.001
+    binding.profit_result = lambda action, _symbol, volume, opened, closed: (
+        (closed - opened) * volume * 100 * (1 if action == binding.ORDER_TYPE_BUY else -1)
+    )
+    app = build_application(provider.config, provider, broker_analysis=analysis)
+    app.bot._bot_user = User(id=999, first_name="Synthetic", is_bot=True, username="synthetic")
+    messages: list[str] = []
+
+    async def capture(_message: Message, text: str, **_kwargs: Any) -> None:
+        messages.append(text)
+
+    monkeypatch.setattr(Message, "reply_text", capture)
+    message = Message(
+        message_id=1, date=datetime.now(timezone.utc), chat=Chat(id=1, type="private"),
+        from_user=User(id=1, first_name="Owner", is_bot=False), text="/calc 50.01",
+        entities=[MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=5)],
+    )
+    update = Update(update_id=1, message=message)
+    update.set_bot(app.bot)
+    message.set_bot(app.bot)
+    handler = next(
+        item for item in app.handlers[0]
+        if (check := item.check_update(update)) is not None and check is not False
+    )
+    check = handler.check_update(update)
+    context = ContextTypes.DEFAULT_TYPE.from_update(update, app)
+    handler.collect_additional_context(context, update, app, check)
+    await handler.handle_update(update, app, check, context)
+
+    assert "2315.251" in messages[0]
 
 
 @pytest.mark.asyncio
@@ -366,9 +409,12 @@ async def test_normal_application_factory_routes_risk_and_never_uses_mock(tmp_pa
     context = ContextTypes.DEFAULT_TYPE.from_update(update, app)
     handler.collect_additional_context(context, update, app, check)
     await handler.handle_update(update, app, check, context)
-    assert "margin-call threshold 50.0% of used margin" in messages[0]
+    assert "Margin level: 1002%" in messages[0]
+    assert "Free margin: $9020.00" in messages[0]
+    assert "Broker threshold: 30% of used margin" in messages[0]
+    assert "Estimated stop-out: Unavailable" in messages[0]
+    assert "Estimated margin call: Unavailable" in messages[0]
     assert "future used margin" in messages[0]
-    assert "not stop-out" in messages[0].lower()
     assert "SIMULATED" not in messages[0]
     assert "orders_get" in binding.calls
     assert not {"order_send", "order_check"} & set(binding.calls)
@@ -377,3 +423,67 @@ async def test_normal_application_factory_routes_risk_and_never_uses_mock(tmp_pa
     messages.clear()
     await handler.handle_update(update, app, check, context)
     assert messages and messages[0].startswith("Unavailable —")
+
+
+@pytest.mark.asyncio
+async def test_broker_risk_mixed_sides_reports_account_facts_but_no_projection(tmp_path, monkeypatch):
+    analysis, provider, binding = _make_analysis(tmp_path, environment="uat")
+    sell = binding.position(ticket=71002, side=binding.POSITION_TYPE_SELL)
+    binding.positions = (binding.position(), sell)
+    app = build_application(provider.config, provider, broker_analysis=analysis)
+    app.bot._bot_user = User(id=999, first_name="Synthetic", is_bot=True, username="synthetic")
+    messages: list[str] = []
+
+    async def capture(_message: Message, text: str, **_kwargs: Any) -> None:
+        messages.append(text)
+
+    monkeypatch.setattr(Message, "reply_text", capture)
+    message = Message(
+        message_id=1, date=datetime.now(timezone.utc), chat=Chat(id=1, type="private"),
+        from_user=User(id=1, first_name="Owner", is_bot=False), text="/risk",
+        entities=[MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=5)],
+    )
+    update = Update(update_id=1, message=message)
+    update.set_bot(app.bot)
+    message.set_bot(app.bot)
+    handler = next(item for item in app.handlers[0] if item.check_update(update))
+    check = handler.check_update(update)
+    context = ContextTypes.DEFAULT_TYPE.from_update(update, app)
+    handler.collect_additional_context(context, update, app, check)
+    await handler.handle_update(update, app, check, context)
+
+    assert "2 Mixed BUY/SELL positions" in messages[0]
+    assert "Margin level: 1002%" in messages[0]
+    assert "Estimated stop-out: Unavailable (both BUY and SELL positions are open)" in messages[0]
+    assert "Estimated margin call: Unavailable (both BUY and SELL positions are open)" in messages[0]
+    assert not {"order_send", "order_check"} & set(binding.calls)
+
+
+@pytest.mark.asyncio
+async def test_broker_risk_does_not_substitute_margin_call_when_stopout_level_missing(tmp_path, monkeypatch):
+    analysis, provider, binding = _make_analysis(tmp_path, environment="uat")
+    del binding.account.margin_so_so
+    app = build_application(provider.config, provider, broker_analysis=analysis)
+    app.bot._bot_user = User(id=999, first_name="Synthetic", is_bot=True, username="synthetic")
+    messages: list[str] = []
+
+    async def capture(_message: Message, text: str, **_kwargs: Any) -> None:
+        messages.append(text)
+
+    monkeypatch.setattr(Message, "reply_text", capture)
+    message = Message(
+        message_id=1, date=datetime.now(timezone.utc), chat=Chat(id=1, type="private"),
+        from_user=User(id=1, first_name="Owner", is_bot=False), text="/risk",
+        entities=[MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=5)],
+    )
+    update = Update(update_id=1, message=message)
+    update.set_bot(app.bot)
+    message.set_bot(app.bot)
+    handler = next(item for item in app.handlers[0] if item.check_update(update))
+    check = handler.check_update(update)
+    context = ContextTypes.DEFAULT_TYPE.from_update(update, app)
+    handler.collect_additional_context(context, update, app, check)
+    await handler.handle_update(update, app, check, context)
+
+    assert "Broker threshold: Unavailable (broker stop-out threshold is missing)" in messages[0]
+    assert "Estimated margin call: Unavailable" in messages[0]

@@ -453,8 +453,11 @@ class MT5TradeExecutor:
         age = Decimal(str(self._clock())) - Decimal(str(timestamp))
         if age < 0 or age > self._maximum_quote_age_seconds:
             raise PositionProviderUnavailable("symbol quote is stale or future-dated")
-        if _decimal_field(tick, "bid") <= 0 or _decimal_field(tick, "ask") <= 0:
+        bid, ask = _decimal_field(tick, "bid"), _decimal_field(tick, "ask")
+        if bid <= 0 or ask <= 0:
             raise PositionProviderUnavailable("current bid/ask is invalid")
+        if ask < bid:
+            raise PositionProviderUnavailable("current bid/ask is crossed")
         self.provider._verify_identity(self.provider._read_identity())
         return tick
 

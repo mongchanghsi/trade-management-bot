@@ -146,10 +146,24 @@ def test_batch_assignment_minimizes_uneven_whole_ticket_deviation_deterministica
         replace(fixtures[0], ticket=1, volume=Decimal("0.10")),
         replace(fixtures[1], ticket=2, volume=Decimal("0.25")),
     )
-    first = assign_whole_tickets(positions, DEFAULT_SPLIT)
-    second = assign_whole_tickets(tuple(reversed(positions)), DEFAULT_SPLIT)
+    two_target_weights = (Decimal("62.5"), Decimal("37.5"))
+    first = assign_whole_tickets(positions, two_target_weights)
+    second = assign_whole_tickets(tuple(reversed(positions)), two_target_weights)
     assert first == second
-    assert first == ((1, 0), (Decimal("0.25"), Decimal("0.10"), Decimal("0")))
+    assert first == ((1, 0), (Decimal("0.25"), Decimal("0.10")))
+
+
+def test_batch_assignment_equal_cost_tie_prefers_lower_target_for_lower_ticket():
+    fixture = mock_fixture()[0]
+    positions = (
+        replace(fixture, ticket=20, volume=Decimal("0.10")),
+        replace(fixture, ticket=10, volume=Decimal("0.10")),
+    )
+    assignments, volumes = assign_whole_tickets(
+        positions, (Decimal("50"), Decimal("50")),
+    )
+    assert assignments == (0, 1)
+    assert volumes == (Decimal("0.10"), Decimal("0.10"))
 
 
 @pytest.mark.asyncio
@@ -191,22 +205,25 @@ async def test_unauthorized_settings_and_tp_do_not_read_or_mutate(tmp_path, capt
 
 
 @pytest.mark.asyncio
-async def test_start_panel_has_requested_rows_without_tp_ladder_and_status_has_no_keyboard(tmp_path, capture):
+async def test_start_and_status_show_same_read_with_persistent_reply_keyboard(tmp_path, capture):
     app, provider, simulator = app_with_mock(config(tmp_path))
     await dispatch(app, command("/status"))
     status_text, status_markup = capture.messages[-1]
-    assert "SIMULATED · MOCK_GOLD · 3 positions" in status_text
-    assert status_markup is None
-    before = len(provider.calls)
-    await dispatch(app, command("/start", update_id=2))
-    panel_text, markup = capture.messages[-1]
-    assert "Position Actions" in panel_text
-    assert [[button.text for button in row] for row in markup.inline_keyboard] == [
+    assert "SIMULATED · ✅ 3 Mixed BUY/SELL positions on MOCK_GOLD · 0.75 lots" in status_text
+    assert status_markup.resize_keyboard is True
+    assert status_markup.is_persistent is True
+    assert status_markup.one_time_keyboard is False
+    assert [[button.text for button in row] for row in status_markup.keyboard] == [
         ["CLOSE ALL", "CLOSE 1/3", "CLOSE 1/2"],
         ["BE NOW", "BASKET BE"],
         ["30% + BE", "50% + BE"],
     ]
-    assert len(provider.calls) == before
+    before = len(provider.calls)
+    await dispatch(app, command("/start", update_id=2))
+    start_text, start_markup = capture.messages[-1]
+    assert start_text == status_text
+    assert start_markup == status_markup
+    assert len(provider.calls) == before + 1
     assert simulator.calls == []
 
 
@@ -235,20 +252,56 @@ async def test_position_action_button_posts_preview_and_keeps_panel_message(tmp_
 
 
 @pytest.mark.asyncio
+async def test_reply_keyboard_exact_text_routes_to_confirmed_action_and_unauthorized_text_is_rejected(tmp_path, capture):
+    app, provider, simulator = app_with_mock(config(tmp_path))
+    await dispatch(app, command("/status"))
+    assert [[button.text for button in row] for row in capture.messages[-1][1].keyboard] == [
+        ["CLOSE ALL", "CLOSE 1/3", "CLOSE 1/2"],
+        ["BE NOW", "BASKET BE"],
+        ["30% + BE", "50% + BE"],
+    ]
+    before_reads = len(provider.calls)
+    await dispatch(app, command("CLOSE ALL", update_id=2))
+    preview, markup = capture.messages[-1]
+    assert preview.startswith("SIMULATED PREVIEW — CLOSE ALL")
+    assert len(provider.calls) == before_reads + 1
+    assert simulator.calls == []
+    confirm = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(app, callback(confirm, update_id=3))
+    assert len(simulator.calls) == 3
+
+    before_reads = len(provider.calls)
+    await dispatch(app, command("CLOSE ALL", user_id=222, chat_id=222, update_id=4))
+    assert "authorized user" in capture.messages[-1][0]
+    assert len(provider.calls) == before_reads
+    await dispatch(app, command("CLOSE ALL", user_id=111, chat_id=-10011,
+                                chat_type="group", update_id=5))
+    assert "private chat" in capture.messages[-1][0]
+    assert len(provider.calls) == before_reads
+
+
+@pytest.mark.asyncio
+async def test_stale_reply_keyboard_action_rechecks_local_simulator_availability(tmp_path, capture):
+    provider = MockPositionProvider(mock_fixture())
+    app = build_application(config(tmp_path), provider)
+    await dispatch(app, command("CLOSE ALL"))
+    assert "simulator recovery is not configured" in capture.messages[-1][0]
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
 async def test_tp_with_args_batches_whole_tickets_and_keeps_split_snapshot(tmp_path, capture):
     cfg = config(tmp_path)
     app, provider, simulator = app_with_mock(cfg)
     keep_simulated_side(simulator, "BUY")
-    await dispatch(app, command("/tp 2320 2330 2340"))
+    await dispatch(app, command("/tp 2320 2330"))
     preview, preview_markup = capture.messages[-1]
     assert "SIMULATED BATCH TP ASSIGNMENT PREVIEW" in preview
     assert "Saved split: TP1 50% · TP2 30% · TP3 20%" in preview
-    assert "TP1 · 2320 · requested 50% (0.175 lots) · assigned 0.25 lots" in preview
+    assert "TP1 · 2320 · requested 62.5% (0.21875 lots) · assigned 0.25 lots" in preview
     assert "Ticket 100102: TP 2325.00 → 2320 · 0.25 lots" in preview
-    assert "TP2 · 2330 · requested 30% (0.105 lots) · assigned 0.10 lots" in preview
+    assert "TP2 · 2330 · requested 37.5% (0.13125 lots) · assigned 0.10 lots" in preview
     assert "Ticket 100101: TP 2320.00 → 2330 · 0.10 lots" in preview
-    assert "TP3 · 2340 · requested 20% (0.07 lots) · assigned 0.00 lots (0%)" in preview
-    assert "EMPTY — no tickets assigned." in preview
     assert "Requested split cannot be matched exactly" in preview
     assert "Ticket 100103" not in preview
     assert simulator.calls == []
@@ -269,12 +322,12 @@ async def test_tp_with_args_batches_whole_tickets_and_keeps_split_snapshot(tmp_p
     assert len(handler.confirmed_batch_plans[-1].assignments) == 2
     assert simulator.calls == []
     assert simulator.tp_calls == [(100101, Decimal("2330")), (100102, Decimal("2320"))]
-    assert "Ticket 100102: TP verified 2325.00 → 2320" in capture.messages[-1][0]
     assert "Ticket 100101: TP verified 2320.00 → 2330" in capture.messages[-1][0]
+    assert "Ticket 100102: TP verified 2325.00 → 2320" in capture.messages[-1][0]
     assert simulator._book.get_ticket(100102).take_profit == Decimal("2320")
     assert simulator._book.get_ticket(100101).take_profit == Decimal("2330")
     await dispatch(app, command("/status", update_id=7))
-    assert "SL: 2300.00 · TP: 2330" in capture.messages[-1][0]
+    assert "Levels: SL Mixed · TP1 2320 · TP2 2330 · TP3 —" in capture.messages[-1][0]
     await dispatch(app, callback(f"tp-ladder:confirm-batch:{token}", update_id=6))
     assert len(handler.confirmed_batch_plans) == 1
     assert "invalid, expired, or already used" in capture.answers[-1]
@@ -287,7 +340,7 @@ async def test_confirmed_tp_batch_applies_only_to_fixed_tickets_and_halts_on_unc
     app, _, simulator = app_with_mock(cfg)
     keep_simulated_side(simulator, "BUY")
     simulator._stop_outcomes[100101] = StopFixtureOutcome("uncertain_after_change")
-    await dispatch(app, command("/tp 2320 2330 2340"))
+    await dispatch(app, command("/tp 2320 2330"))
     _, markup = capture.messages[-1]
     token = markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
     await dispatch(app, callback(f"tp-ladder:confirm-batch:{token}", update_id=2))
@@ -303,13 +356,24 @@ async def test_confirmed_tp_batch_applies_only_to_fixed_tickets_and_halts_on_unc
 @pytest.mark.asyncio
 async def test_invalid_tp_args_and_target_order_are_rejected(tmp_path, capture):
     cfg = config(tmp_path)
-    app, _, _ = app_with_mock(cfg)
-    await dispatch(app, command("/tp 1 2"))
-    assert "Usage: /tp <TP1> <TP2> <TP3>" in capture.messages[-1][0]
     app, _, simulator = app_with_mock(cfg)
     keep_simulated_side(simulator, "BUY")
-    await dispatch(app, command("/tp 2340 2330 2350", update_id=2))
+    await dispatch(app, command("/tp 1 2"))
+    assert "BUY targets must be above the fresh quote" in capture.messages[-1][0]
+    app, _, simulator = app_with_mock(cfg)
+    keep_simulated_side(simulator, "BUY")
+    await dispatch(app, command("/tp 2340 2330", update_id=2))
     assert "BUY targets must be strictly increasing" in capture.messages[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_tp_without_prices_shows_usage_without_reading_positions(tmp_path, capture):
+    cfg = config(tmp_path)
+    provider = MockPositionProvider(mock_fixture())
+    app = build_application(cfg, provider)
+    await dispatch(app, command("/tp"))
+    assert "Usage: /tp <TP1> [TP2 ... TPN]" in capture.messages[-1][0]
+    assert provider.calls == []
 
 
 @pytest.mark.asyncio
@@ -340,7 +404,7 @@ async def test_sell_targets_and_fresh_quote_are_revalidated(tmp_path, capture):
     original = (replace(mock_fixture()[0], direction="SELL", current_price=Decimal("2325")),)
     provider = MockPositionProvider(original)
     app = build_application(cfg, provider)
-    await dispatch(app, command("/tp 2318 2310 2300"))
+    await dispatch(app, command("/tp 2318"))
     preview, markup = capture.messages[-1]
     assert "SIMULATED BATCH TP ASSIGNMENT PREVIEW" in preview
     assert "Ticket 100101:" in preview
@@ -358,7 +422,7 @@ async def test_batch_confirmation_revalidates_all_targets_against_a_valid_fresh_
 ):
     app, _, simulator = app_with_mock(config(tmp_path))
     keep_simulated_side(simulator, "BUY")
-    await dispatch(app, command("/tp 2320 2330 2340"))
+    await dispatch(app, command("/tp 2320 2330"))
     _, markup = capture.messages[-1]
     token = markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
     approved = simulator._book.get_ticket(100101)
@@ -374,7 +438,7 @@ async def test_batch_confirmation_revalidates_all_targets_against_a_valid_fresh_
 async def test_batch_confirmation_rejects_changed_approved_ticket_state(tmp_path, capture, field):
     app, _, simulator = app_with_mock(config(tmp_path))
     keep_simulated_side(simulator, "BUY")
-    await dispatch(app, command("/tp 2320 2330 2340"))
+    await dispatch(app, command("/tp 2320 2330"))
     _, markup = capture.messages[-1]
     token = markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
     position = simulator._book.get_ticket(100101)

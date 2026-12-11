@@ -529,6 +529,54 @@ def estimate_basket_pnl(
     return BasketPnlEstimate(side, positions[0].symbol, currency, price, total, total_volume), None
 
 
+def estimate_stop_fill_pnl(
+    positions: tuple[PositionSnapshot, ...],
+    fixtures: tuple[BreakevenFixture | None, ...],
+    calculator: ProfitCalculator,
+    *,
+    now: float,
+) -> tuple[Decimal | None, str | None]:
+    """Estimate P/L at each protected ticket's SL, including known fixture costs.
+
+    Tickets without an SL are excluded by design; callers must report that scope.
+    This is an estimate at stated stop prices and does not model gaps or fills.
+    """
+
+    if len(positions) != len(fixtures):
+        return None, "stop-loss fixture inputs are incomplete"
+    protected = tuple(
+        (position, fixture) for position, fixture in zip(positions, fixtures)
+        if position.stop_loss is not None
+    )
+    if not protected:
+        return None, "no positions have a stop loss"
+    currencies: set[str] = set()
+    total = Decimal("0")
+    for position, fixture in protected:
+        if fixture is None:
+            return None, f"ticket {position.ticket}: cost or quote inputs are unavailable"
+        reason = _validate_snapshot(position, fixture, now)
+        if reason:
+            return None, f"ticket {position.ticket}: {reason}"
+        costs = _cost_total(fixture)
+        if isinstance(costs, str):
+            return None, f"ticket {position.ticket}: {costs}"
+        currencies.add(fixture.account_currency)
+        assert position.stop_loss is not None
+        gross = calculator.profit(
+            action=position.direction, symbol=position.symbol, volume=position.volume,
+            price_open=position.entry_price, price_close=position.stop_loss,
+        )
+        if gross is None or not gross.is_finite():
+            return None, f"ticket {position.ticket}: stop-price profit estimate is unavailable"
+        total += gross + costs
+        if not total.is_finite():
+            return None, "aggregate stop-fill estimate is not finite"
+    if len(currencies) != 1:
+        return None, "protected tickets use different account currencies"
+    return total, None
+
+
 def solve_basket_price_for_net(
     positions: tuple[PositionSnapshot, ...],
     fixtures: tuple[BreakevenFixture | None, ...],

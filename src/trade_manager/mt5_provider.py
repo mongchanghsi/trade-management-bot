@@ -240,6 +240,7 @@ class WindowsMT5PositionProvider:
             commission=None,
             swap=_optional_decimal(getattr(raw, "swap", None)),
             position_id=_optional_positive_int(getattr(raw, "identifier", None)),
+            origin=_position_origin(raw, binding),
         )
 
 
@@ -282,3 +283,20 @@ def _optional_positive_int(value: object | None) -> int | None:
     except (TypeError, ValueError):
         return None
     return result if result > 0 else None
+
+
+def _position_origin(raw: Any, binding: MT5ReadBinding) -> str:
+    """Map MT5's position reason to a verified manual/EA origin when available."""
+
+    reason = getattr(raw, "reason", None)
+    manual_reasons = {
+        value for name in (
+            "POSITION_REASON_CLIENT", "POSITION_REASON_MOBILE", "POSITION_REASON_WEB",
+        ) if (value := getattr(binding, name, None)) is not None
+    }
+    expert_reason = getattr(binding, "POSITION_REASON_EXPERT", None)
+    if reason in manual_reasons:
+        return "manual"
+    if expert_reason is not None and reason == expert_reason:
+        return "ea"
+    return "ambiguous"

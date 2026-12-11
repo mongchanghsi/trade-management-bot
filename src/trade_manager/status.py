@@ -33,10 +33,12 @@ class StatusHandler:
         provider: PositionProvider,
         *,
         action_buttons_enabled: bool = False,
+        available_actions: frozenset[str] | None = None,
     ) -> None:
         self.config = config
         self.provider = provider
         self.action_buttons_enabled = action_buttons_enabled
+        self.available_actions = available_actions or frozenset()
 
     async def command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = update.effective_message
@@ -67,16 +69,14 @@ class StatusHandler:
             await message.reply_text("This command is available only to the authorized user in a private chat.")
             return
         if (
-            self.config.environment not in {"local", "local-mock"}
-            or self.config.provider_mode != "mock"
-            or not self.provider.is_simulated
-            or not self.action_buttons_enabled
+            not self.action_buttons_enabled
         ):
-            await message.reply_text("Position Actions are available only in configured mock mode.")
+            await message.reply_text("Position Actions are unavailable in this environment.")
             return
         await message.reply_text(
-            "SIMULATED · Position Actions\nChoose an action to build a fresh preview.",
-            reply_markup=_action_keyboard(),
+            ("SIMULATED · " if self.provider.is_simulated else "")
+            + "Position Actions\nChoose an action to build a fresh preview.",
+            reply_markup=_action_keyboard(self.available_actions),
         )
 
     async def callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -165,14 +165,13 @@ def _display(value: Decimal | None) -> str:
     return "Unavailable" if value is None else format(value, "f")
 
 
-def _action_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            label,
-            callback_data="tp-ladder:start" if action == "tp_ladder" else f"status-action:{action}",
-        ) for label, action in row]
+def _action_keyboard(available: frozenset[str]) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(label, callback_data=f"status-action:{action}")
+         for label, action in row if action in available]
         for row in ACTION_BUTTON_ROWS
-    ])
+    ]
+    return InlineKeyboardMarkup([row for row in rows if row])
 
 
 def _split_message(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> tuple[str, ...]:

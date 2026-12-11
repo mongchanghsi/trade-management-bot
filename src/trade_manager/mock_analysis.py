@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal
 
 from telegram import Update
@@ -17,6 +17,7 @@ from .breakeven import (
 )
 from .config import AppConfig
 from .models import PositionProvider, PositionSnapshot
+from .mt5_analysis import MT5AnalysisUnavailable, MT5BrokerAnalysis
 from .mock_breakeven import MockBreakevenProvider
 
 LOGGER = logging.getLogger(__name__)
@@ -213,6 +214,143 @@ class MockAnalysisHandler:
 
     def _label(self) -> str:
         return f"SIMULATED {self.config.symbol}"
+
+
+class BrokerAnalysisHandler:
+    """Read-only UAT/prod /calc and /risk; never substitutes mock inputs."""
+
+    def __init__(self, config: AppConfig, analyzer: MT5BrokerAnalysis) -> None:
+        self.config = config
+        self.analyzer = analyzer
+
+    async def calc_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message, user, chat = update.effective_message, update.effective_user, update.effective_chat
+        if message is None or user is None or chat is None:
+            return
+        if not authorized_private(self.config, user.id, chat.type):
+            await message.reply_text("This command is available only to the authorized user in a private chat.")
+            return
+        if len(context.args) != 1:
+            await message.reply_text("Usage: /calc <signed_amount>\nExample: /calc -25.00")
+            return
+        try:
+            target = Decimal(context.args[0])
+            if not target.is_finite():
+                raise InvalidOperation
+            snapshot = self.analyzer.read_snapshot()
+            positions = snapshot.positions
+            if not positions:
+                await message.reply_text(f"No open positions for {self.config.symbol}.")
+                return
+            if len({item.direction for item in positions}) != 1:
+                await message.reply_text("Action could not be performed: both BUY and SELL positions are open.")
+                return
+            side = positions[0].direction
+            current_quote = snapshot.bid if side == "BUY" else snapshot.ask
+            current_total = _broker_total(self.analyzer, positions, current_quote)
+            if current_total is None:
+                await message.reply_text("Unavailable — a required swap or broker profit input is unavailable.")
+                return
+            if current_total == target:
+                await message.reply_text(
+                    f"{self.config.environment.upper()} /calc {self.config.symbol}: current estimated P/L "
+                    f"{current_total} {snapshot.account_currency}; target {target} {snapshot.account_currency}; "
+                    f"target already met at {current_quote}. Uses MT5 order_calc_profit plus known current swap; "
+                    "commission and fees are excluded. Estimate only; no position changed."
+                )
+                return
+            price = _solve_broker_price(self.analyzer, positions, target, side, snapshot.tick_size, current_quote)
+            quote_side = "Bid" if side == "BUY" else "Ask"
+            await message.reply_text(
+                f"{self.config.environment.upper()} /calc {self.config.symbol}: current estimated P/L "
+                f"{current_total} {snapshot.account_currency}; target {target} {snapshot.account_currency}; "
+                f"estimated {quote_side} {price}. Uses MT5 order_calc_profit in account currency plus known "
+                "current swap; commission and fees are excluded. Estimate only; no position changed."
+            )
+        except MT5AnalysisUnavailable as error:
+            await message.reply_text(f"Unavailable — {error}.")
+        except (InvalidOperation, ValueError):
+            await message.reply_text("Target P/L must be a finite signed number. Example: /calc -25.00")
+        except Exception:
+            await message.reply_text("Unavailable — a verified broker P/L estimate could not be calculated.")
+
+    async def risk_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        del context
+        message, user, chat = update.effective_message, update.effective_user, update.effective_chat
+        if message is None or user is None or chat is None:
+            return
+        if not authorized_private(self.config, user.id, chat.type):
+            await message.reply_text("This command is available only to the authorized user in a private chat.")
+            return
+        try:
+            snapshot = self.analyzer.read_snapshot()
+        except MT5AnalysisUnavailable as error:
+            await message.reply_text(f"Unavailable — {error}.")
+            return
+        if snapshot.margin_call_mode not in {"percent", "money"}:
+            await message.reply_text("Unavailable — broker margin-call threshold mode is unsupported or unavailable.")
+            return
+        threshold = (
+            f"{snapshot.margin_call_level}% of used margin"
+            if snapshot.margin_call_mode == "percent"
+            else f"{snapshot.margin_call_level} {snapshot.account_currency} equity"
+        )
+        if snapshot.risk_unavailable_reason:
+            await message.reply_text(
+                f"{self.config.environment.upper()} /risk {self.config.symbol}: broker margin-call threshold "
+                f"{threshold}; current equity {snapshot.equity} {snapshot.account_currency}, used margin "
+                f"{snapshot.used_margin} {snapshot.account_currency}. Unavailable — "
+                f"{snapshot.risk_unavailable_reason}. This is not stop-out; no position changed."
+            )
+            return
+        await message.reply_text(
+            f"Unavailable — broker threshold is {threshold}, but future used margin/equity behavior for the "
+            "existing exposure has not been validated. No stop-out estimate is substituted."
+        )
+
+
+def _broker_total(analyzer: MT5BrokerAnalysis, positions: tuple[PositionSnapshot, ...], price: Decimal) -> Decimal | None:
+    total = Decimal("0")
+    for position in positions:
+        result = analyzer.estimate_position_pnl(position, price)
+        if result.total_with_known_costs is None:
+            return None
+        total += result.total_with_known_costs
+    return total
+
+
+def _solve_broker_price(
+    analyzer: MT5BrokerAnalysis,
+    positions: tuple[PositionSnapshot, ...],
+    target: Decimal,
+    side: str,
+    tick_size: Decimal,
+    current_quote: Decimal,
+) -> Decimal:
+    low = max(tick_size, current_quote / Decimal("2"))
+    high = current_quote * Decimal("2")
+    low_value = _broker_total(analyzer, positions, low)
+    high_value = _broker_total(analyzer, positions, high)
+    for _ in range(64):
+        if low_value is not None and high_value is not None and min(low_value, high_value) <= target <= max(low_value, high_value):
+            break
+        low = max(tick_size, low / Decimal("2"))
+        high *= 2
+        low_value = _broker_total(analyzer, positions, low)
+        high_value = _broker_total(analyzer, positions, high)
+    if low_value is None or high_value is None or not min(low_value, high_value) <= target <= max(low_value, high_value):
+        raise MT5AnalysisUnavailable("no valid positive price solution is available")
+    for _ in range(72):
+        middle = (low + high) / 2
+        value = _broker_total(analyzer, positions, middle)
+        if value is None:
+            raise MT5AnalysisUnavailable("broker profit calculation or swap became unavailable")
+        if (side == "BUY" and value < target) or (side == "SELL" and value > target):
+            low = middle
+        else:
+            high = middle
+    units = ((low + high) / 2 / tick_size).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return units * tick_size
 
 
 def register_analysis_handlers(application: Application, handler: MockAnalysisHandler) -> None:

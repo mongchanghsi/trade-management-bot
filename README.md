@@ -5,13 +5,13 @@ Trade-management-only Telegram application for reviewing and managing existing X
 ## Objectives
 
 - Read current XAUUSD positions and report their broker-reported state.
-- Preview and simulate existing-position stop changes and partial/full closes using explicit mock fixtures.
+- Preview and run confirmed mock actions locally; route UAT writes only through the ticket-scoped MT5 executor after fresh identity and position checks.
 - Require user allowlisting for every command. STATUS returns a fresh snapshot immediately in the authorized private chat; all close and breakeven operations still require explicit confirmation.
 - Run as an isolated Python 3.13 process alongside a dedicated MT5 terminal on Windows.
 
 ## Features in scope
 
-`STATUS`, `BE NOW`, `BASKET BE`, `/sl`, `/calc`, `/risk`, `30% + BE`, `50% + BE`, `CLOSE 1/3`, `CLOSE 1/2`, and `CLOSE ALL`. Stop changes and closes run only against explicit mock fixtures; the MT5 adapter remains read-only. See [PRD](docs/PRD.md) and [trade rules](docs/TRADE_MANAGEMENT_RULES.md). No trading entry, signals, dashboard, API, or database.
+`/status`, `/risk`, and `/calc` are read-only in all environments. Local mutation commands use the simulator. UAT supports confirmed `/tp` batch, `/sl`, `/be_now`, and CLOSE ALL/1/3/1/2 through a narrow executor. Basket and compound cost-adjusted BE remain blocked in MT5 mode. Production executor wiring is gated by `TRADE_MANAGER_PROD_WRITES_ENABLED=false` by default. No trading entry, pending order, increase, reversal, signals, dashboard, API, or database.
 
 ## Technology
 
@@ -19,9 +19,7 @@ Python 3.13, `python-telegram-bot`, optional MetaTrader5 Python integration on W
 
 ## Local development
 
-`TRADE_MANAGER_ENVIRONMENT` selects STATUS data: `local` uses fictional `MOCK_GOLD` mock positions and labels output `SIMULATED`; `uat` uses the Windows MT5 provider after demo-account and terminal identity checks; `prod` requires a verified live account. A separate ticket-scoped MT5 executor is present but is not wired into Telegram commands, so UAT and production command writes remain disabled in this revision. `TRADE_MANAGER_PROD_WRITES_ENABLED` defaults to false and is only a future production gate, not an execution switch by itself. `local-mock` is a legacy alias for `local`; no MT5 package or identity settings are needed locally. See [deployment configuration](docs/DEPLOYMENT.md#environment-configuration-and-migration).
-
-The three-position scenario is the local mock default. To use the original single-position scenario, set this in your private `.env` (keep `TRADE_MANAGER_ENVIRONMENT=local`):
+`TRADE_MANAGER_ENVIRONMENT` selects all data access: `local` uses fictional `MOCK_GOLD`; `uat` requires the verified Windows MT5 demo identity; `prod` requires the verified live identity. There is no mock fallback. UAT command wiring is present but has only offline fake-binding verification; Windows demo execution is still pending. Production writes require the explicit flag and remain off in the supplied configuration. `local-mock` is a legacy alias for `local`; no MT5 package or identity settings are needed locally. See the [command matrix](docs/COMMAND_MATRIX.md) and [deployment configuration](docs/DEPLOYMENT.md#environment-configuration-and-migration).
 
 The three-position scenario is the local mock default. To use the original single-position scenario, set this in your private `.env` (keep `TRADE_MANAGER_ENVIRONMENT=local`):
 
@@ -48,7 +46,7 @@ After changing `.env`, stop the current process with Ctrl+C and restart it from 
 
 3. To run the mock bot manually, copy `.env.example` to `.env`, leave `TRADE_MANAGER_ENVIRONMENT=local`, and set your Telegram bot token and personal numeric user ID. Do not set the deprecated `TRADE_MANAGER_PROVIDER` for a new configuration. Then run `python -m trade_manager.main`. Starting that command polls Telegram. Never commit `.env`.
 
-For Windows UAT demo, install 64-bit CPython 3.13 and run `python -m pip install -e '.[dev,mt5-demo]'`; set `TRADE_MANAGER_ENVIRONMENT=uat`, exact broker symbol, and all MT5 identity fields. STATUS rejects identity mismatches and never falls back to mock. Production uses a separate Windows checkout, bot, terminal/data directory and `.env`; set `TRADE_MANAGER_ENVIRONMENT=prod` and the expected live identity. Writes default off and no Telegram write commands are currently wired to the MT5 executor. If an old `.env` contains `TRADE_MANAGER_PROVIDER`, remove it; if retained, `mock` must match `local` and `mt5-demo` must match `uat` or `prod`. See the [Windows deployment and identity checklist](docs/DEPLOYMENT.md).
+For Windows UAT demo, install 64-bit CPython 3.13 and run `python -m pip install -e '.[dev,mt5-demo]'`; set `TRADE_MANAGER_ENVIRONMENT=uat`, exact broker symbol, and all MT5 identity fields. STATUS, `/risk`, and `/calc` use verified broker reads. Confirmed UAT write flows are wired, but must not be used until Phase 2 Windows read acceptance and separate command-by-command demo approval/evidence pass. Production uses a separate Windows checkout, bot, terminal/data directory and `.env`; `TRADE_MANAGER_PROD_WRITES_ENABLED` must remain `false` unless a later release explicitly authorizes the production gate. See the [Windows deployment and identity checklist](docs/DEPLOYMENT.md).
 
 ## Testing
 
@@ -70,6 +68,7 @@ One Windows VPS hosts separate UAT and production Python processes, MT5 terminal
 - [Decisions and ADRs](docs/DECISIONS.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Independent Review Log](docs/REVIEW_LOG.md)
+- [Environment command matrix](docs/COMMAND_MATRIX.md)
 
 ./.venv313/bin/python -m trade_manager.main
 

@@ -118,6 +118,8 @@ class CloseRecoveryJournal:
                 "direction": plan.direction,
                 "volume": str(plan.volume),
                 "origin": plan.origin,
+                "stop_loss": _decimal_or_none(plan.stop_loss),
+                "take_profit": _decimal_or_none(plan.take_profit),
                 "requested_volume": _decimal_or_none(plan.requested_volume),
                 "planned_volume": _decimal_or_none(plan.planned_volume),
                 "requested_percentage": str(plan.requested_percentage),

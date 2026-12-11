@@ -221,7 +221,7 @@ async def test_start_rejects_unauthorized_users_and_non_mock_mode(telegram_captu
     config = __import__("dataclasses").replace(config, provider_mode="mt5-demo", environment="uat")
     app = make_application(provider, config)
     await dispatch(app, make_command_update(text="/start", update_id=2))
-    assert "only in configured mock mode" in telegram_capture.messages[-1][0]
+    assert "unavailable in this environment" in telegram_capture.messages[-1][0]
     assert telegram_capture.messages[-1][1] is None
     assert provider.calls == []
 

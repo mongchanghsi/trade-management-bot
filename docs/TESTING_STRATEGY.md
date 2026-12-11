@@ -107,6 +107,12 @@ Smallest next action: run the documented checklist on the intended Windows x64 U
 
 Mock Phase 1 acceptance does not use Telegram, MT5, real credentials, or a durable trade journal. Windows UAT later uses synthetic or small demo positions created manually outside the application. Demonstrate operations where enabled, confirmation, cancellation/expiry, unauthorized and group rejection, duplicate callbacks, broker constraints, failure behavior, no prohibited MT5 request and separate UAT data directories. Verify hedging close targeting; if only netting is available, keep all mutations disabled until no-reversal behavior is proven. Capture redacted evidence and reconcile terminal history.
 
+### Offline UAT command wiring evidence (2026-12-11)
+
+The normal application factory is tested with a fake MT5 binding. Coverage includes UAT `/status` with executor absent; UAT `/calc` and `/risk` broker-analysis handlers; confirmed `/tp` batch, `/sl`, BE NOW, CLOSE ALL, CLOSE 1/3, CLOSE 1/2; manual and verified EA origins; ambiguous-origin skip; preview with zero writes; one ticket-scoped dispatch on confirmation; duplicate/stale/wrong-account rejection; preserved SL or TP; action-button authorization; uncertainty halting later batch tickets and blocking subsequent writes. Factory tests reject production opt-out and executor identity mismatch. Production execution is not exercised. Run `./.venv313/bin/python -m pytest -q`; exact final result is recorded in `REVIEW_LOG.md`.
+
+This evidence is offline only. It does not verify Windows package/terminal compatibility, broker origin classification, quote or stop/freeze behavior, correlated history availability, Windows journal durability, actual execution, or live Telegram delivery. `/basket_be`, `/close_30_be`, and `/close_half_be` remain blocked in MT5 mode because cost attribution is unavailable. `/calc` uses broker `order_calc_profit` plus known swap and excludes commission/fees; `/risk` returns Unavailable when account exposure or future margin behavior cannot be established.
+
 ## Production release criteria
 
 All tests pass on pinned Windows build; independent specialist review recorded; broker-specific BE and volume behavior verified; environment/account guards demonstrated; recovery and monitoring rehearsed; protected `master` PR and production approval enforced. A green unit test suite alone is not evidence of real execution correctness.

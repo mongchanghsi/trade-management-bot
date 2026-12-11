@@ -1430,7 +1430,8 @@ async def test_compound_preflight_ineligible_cost_skips_close(capture):
     )
     app = make_app(provider, FakeClock(), simulator, breakeven_provider=be_provider, profit_calculator=calculator)
     await dispatch(app, command_update("/close_30_be"))
-    assert capture.messages[-1][0] == "No eligible positions for 30% + BE."
+    assert capture.messages[-1][0].startswith("No eligible positions for 30% + BE.")
+    assert "swap_remaining" in capture.messages[-1][0]
     assert capture.messages[-1][1] is None
     assert simulator.calls == [] and simulator.stop_calls == []
     assert book.get_ticket(7).volume == Decimal("0.10")

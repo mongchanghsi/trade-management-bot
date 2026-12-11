@@ -2,12 +2,12 @@
 
 ## Project boundary
 
-This repository is for a trade-management-only Telegram assistant for existing XAUUSD positions in MT5. Never implement market entries, pending orders, TP modifications, signals, strategy execution, close-by, or generic order submission. Initial foundation work is documentation only until roadmap implementation is authorized.
+This repository is for a trade-management-only Telegram assistant for existing XAUUSD positions in MT5. Never implement market entries, position increases/reversals, pending orders, signals, strategy execution, close-by, or generic order submission. Confirmed TP updates are permitted only for an existing previewed ticket through the narrow executor, preserving SL. Production writes remain disabled by default. Implementation is authorized only within the user's stated phase scope.
 
 ## Safety invariants
 
 - MT5 is source of truth; retrieve fresh state before each action.
-- Only expose narrow reads, existing-position SL modification, and existing-position close operations.
+- Only expose narrow reads, existing-position SL/TP modification, and existing-position close operations.
 - Validate account/environment identity, exact symbol and ticket, volume constraints, and confirmation before every mutation.
 - Require authorization for every command. STATUS is read-only and returns a fresh exact-symbol snapshot immediately to the authorized private user; mutation commands require explicit confirmation.
 - Never retry an uncertain trade result. Never report success without fresh verification.

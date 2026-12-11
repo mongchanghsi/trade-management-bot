@@ -9,7 +9,7 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
@@ -24,6 +24,9 @@ from .config import AppConfig
 from .models import PositionProvider, PositionProviderUnavailable, PositionSnapshot
 from .mock_breakeven import MockBreakevenProvider
 from .mock_execution import MockCloseSimulator, SimulatedReceipt
+
+if TYPE_CHECKING:
+    from .mt5_execution import MT5TradeExecutor
 
 LOGGER = logging.getLogger(__name__)
 CLOSE_HANDLER_KEY = "close_preview_handler"
@@ -86,6 +89,8 @@ class TicketPlan:
     planned_percentage: Decimal | None
     remaining_volume: Decimal | None
     skip_reason: str | None
+    stop_loss: Decimal | None = None
+    take_profit: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +163,7 @@ def plan_ticket_close(
     position: PositionSnapshot,
     action: CloseAction,
     rules: VolumeRules,
+    *, allow_ea: bool = False,
 ) -> TicketPlan:
     """Plan a single synthetic ticket; no trade or external provider calls."""
 
@@ -170,7 +176,7 @@ def plan_ticket_close(
         return _skip(position, requested, requested_pct, "symbol does not match fixture volume rules")
     if position.direction not in {"BUY", "SELL"}:
         return _skip(position, requested, requested_pct, "position direction is invalid")
-    if position.origin != "manual":
+    if position.origin != "manual" and not (allow_ea and position.origin == "ea"):
         return _skip(position, requested, requested_pct,
                      "EA-origin position" if position.origin == "ea" else "position origin is ambiguous")
     try:
@@ -207,6 +213,7 @@ def plan_ticket_close(
             requested_volume=requested, requested_percentage=requested_pct,
             planned_volume=planned, planned_percentage=actual_pct,
             remaining_volume=remaining, skip_reason=None,
+            stop_loss=position.stop_loss, take_profit=position.take_profit,
         )
     except (ValueError, InvalidOperation, ArithmeticError) as error:
         return _skip(position, requested, requested_pct, str(error))
@@ -220,6 +227,7 @@ def _skip(position: PositionSnapshot, requested: Decimal, requested_pct: Decimal
         requested_volume=requested, requested_percentage=requested_pct,
         planned_volume=None, planned_percentage=None, remaining_volume=None,
         skip_reason=reason,
+        stop_loss=position.stop_loss, take_profit=position.take_profit,
     )
 
 
@@ -244,7 +252,7 @@ def _round_to_step(volume: Decimal, rules: VolumeRules) -> Decimal:
 
 
 class ClosePreviewHandler:
-    """Telegram preview handler that refuses non-simulated providers."""
+    """Confirmed action handler for the local simulator or an injected MT5 executor."""
 
     def __init__(
         self, config: AppConfig, provider: PositionProvider, rules: VolumeRules,
@@ -254,6 +262,7 @@ class ClosePreviewHandler:
         recovery_journal: CloseRecoveryJournal | None = None,
         breakeven_provider: MockBreakevenProvider | None = None,
         profit_calculator: ProfitCalculator | None = None,
+        executor: MT5TradeExecutor | None = None,
     ) -> None:
         self.config, self.provider, self.rules, self.clock = config, provider, rules, clock
         self.confirmations = confirmations or ClosePreviewStore(config.confirmation_ttl_seconds)
@@ -275,10 +284,11 @@ class ClosePreviewHandler:
         self.recovery_journal = recovery_journal
         self.breakeven_provider = breakeven_provider
         self.profit_calculator = profit_calculator
+        self.executor = executor
 
     @property
     def action_flows_enabled(self) -> bool:
-        """True only when all six actions can create and execute mock previews."""
+        """True when at least one supported confirmed action can be built."""
 
         return (
             self.config.provider_mode == "mock"
@@ -288,7 +298,15 @@ class ClosePreviewHandler:
             and self.recovery_journal is not None
             and self.breakeven_provider is not None
             and self.profit_calculator is not None
-        )
+        ) or self.executor is not None
+
+    @property
+    def available_action_names(self) -> frozenset[str]:
+        if self.executor is not None:
+            return frozenset({"close_all", "close_third", "close_half", "be_now"})
+        if self.action_flows_enabled:
+            return frozenset({"close_all", "close_third", "close_half", "be_now", "basket_be", "close_30_be", "close_half_be"})
+        return frozenset()
 
     def _plan_action(
         self,
@@ -393,6 +411,77 @@ class ClosePreviewHandler:
             fixtures.append(fixture)
         return tuple(plans), tuple(be_plans), tuple(fixtures)
 
+    def _write_available(self) -> bool:
+        if self.executor is not None:
+            return (
+                self.config.environment == "uat"
+                or (self.config.environment == "prod" and self.config.prod_writes_enabled)
+            )
+        return (
+            self.config.environment in {"local", "local-mock"}
+            and self.config.provider_mode == "mock"
+            and self.provider.is_simulated
+        )
+
+    def _unavailable_action_reason(self, action: CloseAction) -> str:
+        if self.config.environment in {"local", "local-mock"} and not self.provider.is_simulated:
+            return "Close previews are available only with the simulated provider."
+        if self.config.environment == "prod" and not self.config.prod_writes_enabled:
+            return "Production writes are disabled. No request was sent."
+        if self.config.environment in {"uat", "prod"} and self.executor is None:
+            return f"{ACTION_LABELS[action]} is unavailable: verified MT5 executor is not configured. No request was sent."
+        return f"{ACTION_LABELS[action]} is available only with its configured execution provider."
+
+    def _plan_mt5_action(
+        self,
+        action: CloseAction,
+        positions: Sequence[PositionSnapshot],
+        *,
+        requested_price: Decimal | None,
+    ) -> tuple[tuple[TicketPlan, ...], tuple[BreakevenPlan, ...], tuple[BreakevenFixture | None, ...]]:
+        assert self.executor is not None
+        if action not in {"close_third", "close_half", "close_all", "be_now", "set_sl"}:
+            raise ValueError("this broker action is not enabled")
+        if action in {"close_third", "close_half", "close_all"}:
+            return tuple(plan_ticket_close(p, action, self.rules, allow_ea=True) for p in positions), (), ()
+
+        plans = tuple(_identity_plan(p) for p in positions)
+        be_plans: list[BreakevenPlan] = []
+        for position in positions:
+            target = requested_price if action == "set_sl" else position.entry_price
+            reason: str | None = None
+            already_protected = bool(
+                position.stop_loss is not None
+                and target is not None
+                and _is_at_least_as_protective(position.direction, position.stop_loss, target)
+            )
+            if position.origin not in {"manual", "ea"}:
+                reason = "position origin cannot be verified"
+            elif action == "be_now" and position.stop_loss is None:
+                reason = "BE NOW requires an existing SL under the approved stop policy"
+            elif target is None or not target.is_finite() or target <= 0:
+                reason = "requested stop target is invalid"
+            elif action == "set_sl" and position.stop_loss is not None and (
+                (position.direction == "BUY" and target < position.stop_loss)
+                or (position.direction == "SELL" and target > position.stop_loss)
+            ):
+                reason = "requested SL would loosen the existing stop"
+            elif already_protected:
+                reason = None
+            else:
+                reason = self.executor.validate_stop_context(position.symbol, position.direction, target)
+            if reason:
+                be_plans.append(BreakevenPlan(position.ticket, False, target, None, reason))
+            elif position.stop_loss is not None and _is_at_least_as_protective(
+                position.direction, position.stop_loss, target,
+            ):
+                be_plans.append(BreakevenPlan(
+                    position.ticket, True, target, None, None, already_protected=True,
+                ))
+            else:
+                be_plans.append(BreakevenPlan(position.ticket, True, target, None, None))
+        return plans, tuple(be_plans), ()
+
     async def command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message, user, chat = update.effective_message, update.effective_user, update.effective_chat
         if message is None or user is None or chat is None:
@@ -441,12 +530,8 @@ class ClosePreviewHandler:
         if user is None or chat is None or not authorized_private(self.config, user.id, chat.type):
             await query.answer("Not authorized for this private request.", show_alert=True)
             return
-        if (
-            self.config.provider_mode != "mock"
-            or self.config.environment not in {"local", "local-mock"}
-            or not self.provider.is_simulated
-        ):
-            await query.answer("Position Actions are available only in mock mode.", show_alert=True)
+        if not self._write_available():
+            await query.answer("Position Actions are unavailable in this environment.", show_alert=True)
             return
         action = _parse_action_button(query.data)
         if action is None or query.message is None:
@@ -475,8 +560,14 @@ class ClosePreviewHandler:
         message, user, chat = update.effective_message, update.effective_user, update.effective_chat
         if message is None or user is None or chat is None:
             return
-        if not self.provider.is_simulated:
-            await message.reply_text("Close previews are available only with the simulated provider.")
+        if not self._write_available():
+            await message.reply_text(self._unavailable_action_reason(action))
+            return
+        if self.executor is not None and action in {"basket_be", "close_30_be", "close_half_be"}:
+            await message.reply_text(
+                f"{ACTION_LABELS[action]} is blocked in {self.config.environment}: broker cost attribution "
+                "and remaining-volume cost inputs have not been validated."
+            )
             return
         if positions is None:
             if self.simulator is not None and self.recovery_journal is not None:
@@ -484,7 +575,7 @@ class ClosePreviewHandler:
                 if blocked:
                     await message.reply_text(blocked)
                     return
-            if action in {"be_now", "basket_be", "close_30_be", "close_half_be"} and (
+            if self.executor is None and action in {"be_now", "basket_be", "close_30_be", "close_half_be"} and (
                 self.breakeven_provider is None or self.profit_calculator is None
             ):
                 await message.reply_text("SIMULATED BE is disabled: no approved cost/quote fixture is configured.")
@@ -509,15 +600,21 @@ class ClosePreviewHandler:
             if blocked:
                 await message.reply_text(blocked)
                 return
-        if action in {"be_now", "basket_be", "set_sl", "close_30_be", "close_half_be"} and (
+        if self.executor is None and action in {"be_now", "basket_be", "set_sl", "close_30_be", "close_half_be"} and (
             self.breakeven_provider is None or self.profit_calculator is None
         ):
             await message.reply_text("SIMULATED BE is disabled: no approved cost/quote fixture is configured.")
             return
         try:
-            plans, be_plans, be_fixtures = self._plan_action(
-                action, exact, requested_price=requested_price,
-            )
+            if self.executor is None:
+                plans, be_plans, be_fixtures = self._plan_action(
+                    action, exact, requested_price=requested_price,
+                )
+            else:
+                self.rules = self.executor.volume_rules(self.config.symbol)
+                plans, be_plans, be_fixtures = self._plan_mt5_action(
+                    action, exact, requested_price=requested_price,
+                )
         except Exception:
             if action == "basket_be":
                 await message.reply_text("BASKET BE preview rejected: a required cost, quote, or symbol input is unavailable.")
@@ -533,30 +630,29 @@ class ClosePreviewHandler:
             else any(plan.skip_reason is None for plan in plans)
         )
         if not has_eligible:
-            if action == "set_sl":
-                reasons = "\n".join(
-                    f"Ticket {plan.ticket}: skipped — {be_plan.reason}."
-                    for plan, be_plan in zip(plans, be_plans)
-                    if not be_plan.eligible
-                )
-                await message.reply_text(f"SL preview rejected: no tickets are eligible.\n{reasons}")
-                return
-            await message.reply_text(f"No eligible positions for {ACTION_LABELS[action]}.")
+            reasons = []
+            for plan, be_plan in zip(plans, be_plans):
+                reason = plan.skip_reason or (be_plan.reason if be_plan and not be_plan.eligible else None)
+                if reason:
+                    reasons.append(f"Ticket {plan.ticket}: skipped — {reason}.")
+            detail = "\n" + "\n".join(reasons) if reasons else ""
+            await message.reply_text(f"No eligible positions for {ACTION_LABELS[action]}.{detail}")
             return
         preview = self.confirmations.issue(
             user_id=user.id, chat_id=chat.id, environment=self.config.environment,
             action=action, symbol=self.config.symbol, plans=plans, now=self.clock(),
             be_plans=be_plans, be_fixtures=be_fixtures, requested_price=requested_price,
         )
-        LOGGER.info("event=close_preview_issued actor_id=%s environment=%s action=%s simulated=true",
-                    user.id, self.config.environment, action)
+        LOGGER.info("event=close_preview_issued actor_id=%s environment=%s action=%s simulated=%s",
+                    user.id, self.config.environment, action, self.executor is None)
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton("Confirm", callback_data=f"{CALLBACK_PREFIX}confirm:{action}:{preview.token}"),
             InlineKeyboardButton("Cancel", callback_data=f"{CALLBACK_PREFIX}cancel:{action}:{preview.token}"),
         ]])
         await message.reply_text(
             _format_preview(preview)
-            + "\nConfirm this simulation? No real position will be changed.",
+            + ("\nConfirm this simulation? No real position will be changed."
+               if self.executor is None else "\nConfirm this exact existing-ticket scope and proposed changes?"),
             reply_markup=keyboard,
         )
 
@@ -582,7 +678,10 @@ class ClosePreviewHandler:
                 return
             await query.answer("Cancelled.")
             if query.message is not None:
-                await query.message.reply_text("SIMULATED close preview cancelled. No position was closed.")
+                await query.message.reply_text(
+                    "SIMULATED preview cancelled. No position was changed."
+                    if self.executor is None else "Preview cancelled. No MT5 request was sent."
+                )
             return
 
         preview = self.confirmations.consume(
@@ -592,23 +691,23 @@ class ClosePreviewHandler:
         if preview is None:
             await query.answer("This preview is invalid, expired, or already used.", show_alert=True)
             return
-        await query.answer("Simulation confirmed.")
+        await query.answer("Simulation confirmed." if self.executor is None else "Confirmation consumed; revalidating.")
         if self.recovery_journal is not None:
             blocked = self.recovery_journal.block_message
             if blocked:
                 await self._reply(query, blocked)
                 return
-        if not self.provider.is_simulated:
-            await self._reply(query, "SIMULATION unavailable: provider is not simulated. No position was closed.")
+        if not self._write_available():
+            await self._reply(query, self._unavailable_action_reason(preview.action))
             return
         try:
             current = self.provider.read_positions(preview.symbol)
         except Exception:
-            await self._reply(query, "SIMULATION unavailable: fresh positions could not be read. No position was closed.")
+            await self._reply(query, "Action unavailable: fresh verified positions could not be read; no request was sent.")
             return
         exact_current = tuple(position for position in current if position.symbol == preview.symbol)
         if len({position.ticket for position in exact_current}) != len(exact_current):
-            await self._reply(query, "SIMULATION invalidated: fresh fixture has duplicate ticket identities. No position was closed.")
+            await self._reply(query, "Approval invalidated: fresh positions contain duplicate ticket identities. No request was sent.")
             return
         current_by_ticket = {
             position.ticket: position for position in current
@@ -617,12 +716,17 @@ class ClosePreviewHandler:
         if preview.action in {"basket_be", "set_sl"} and {
             position.ticket for position in exact_current
         } != {plan.ticket for plan in preview.plans}:
-            await self._reply(query, "SIMULATION invalidated: basket membership changed. Request a fresh preview.")
+            await self._reply(query, "Approval invalidated: basket membership changed. Request a fresh preview.")
             return
         if not _manifest_matches(preview.plans, current_by_ticket):
-            await self._reply(query, "SIMULATION invalidated: a previewed position's identity, side, volume, or origin changed. No position was closed.")
+            await self._reply(
+                query,
+                "SIMULATION invalidated: a previewed position's identity, side, volume, or origin changed. No position was closed."
+                if self.executor is None else
+                "Approval invalidated: a previewed position's identity, side, volume, origin, SL, or TP changed. No request was sent.",
+            )
             return
-        if preview.action in {"be_now", "basket_be", "set_sl", "close_30_be", "close_half_be"}:
+        if self.executor is None and preview.action in {"be_now", "basket_be", "set_sl", "close_30_be", "close_half_be"}:
             try:
                 current_plans, current_be_plans, current_be_fixtures = self._plan_action(
                     preview.action,
@@ -639,7 +743,7 @@ class ClosePreviewHandler:
             ):
                 await self._reply(query, "SIMULATION invalidated: breakeven cost, quote, or symbol inputs changed. Request a fresh preview.")
                 return
-        if self.simulator is None:
+        if self.executor is None and self.simulator is None:
             await self._reply(
                 query,
                 "SIMULATION — confirmation validated, but no simulator is configured. No position was closed or simulated stop changed.",
@@ -669,7 +773,20 @@ class ClosePreviewHandler:
                 "STATUS remains available.",
             )
             return
-        if action == "be_now":
+        if self.executor is not None:
+            try:
+                self.rules = self.executor.volume_rules(self.config.symbol)
+                current_plans, current_be_plans, _ = self._plan_mt5_action(
+                    preview.action, exact_current, requested_price=preview.requested_price,
+                )
+            except Exception:
+                await self._reply(query, "Approval invalidated: fresh broker specifications or stop checks are unavailable. No request was sent.")
+                return
+            if current_plans != preview.plans or current_be_plans != preview.be_plans:
+                await self._reply(query, "Approval invalidated: fresh volume or stop constraints changed. Request a new preview.")
+                return
+            result_lines = self._execute_mt5_batch(preview, action_id, current_by_ticket)
+        elif action == "be_now":
             result_lines = await self._execute_be_now_batch(preview, action_id)
         elif action in {"basket_be", "set_sl"}:
             result_lines = await self._execute_stop_batch(preview, action_id)
@@ -678,11 +795,12 @@ class ClosePreviewHandler:
                 preview.plans, preview.symbol, action_id,
                 be_plans=preview.be_plans if action in {"close_30_be", "close_half_be"} else None,
             )
-        LOGGER.info("event=close_preview_confirmed actor_id=%s environment=%s action=%s simulated=true simulator_only=true",
-                    user.id, self.config.environment, action)
+        LOGGER.info("event=close_preview_confirmed actor_id=%s environment=%s action=%s simulated=%s",
+                    user.id, self.config.environment, action, self.executor is None)
         await self._reply(
             query,
-            f"SIMULATION — {ACTION_LABELS[action]} results for {preview.symbol}. No real trade was placed.\n"
+            (f"SIMULATION — {ACTION_LABELS[action]} results for {preview.symbol}. No real trade was placed.\n"
+             if self.executor is None else f"{self.config.environment.upper()} — {ACTION_LABELS[action]} results for {preview.symbol}.\n")
             + "\n".join(result_lines),
         )
 
@@ -908,6 +1026,122 @@ class ClosePreviewHandler:
                 )
         return rows
 
+    def _execute_mt5_batch(
+        self,
+        preview: ClosePreview,
+        action_id: str,
+        approved_positions: dict[int, PositionSnapshot],
+    ) -> list[str]:
+        """Dispatch only the fixed confirmed tickets and halt on uncertainty."""
+        assert self.executor is not None and self.recovery_journal is not None
+        rows: list[str] = []
+        unresolved = False
+        plans_by_ticket = {item.ticket: item for item in preview.be_plans}
+        for index, plan in enumerate(preview.plans):
+            if plan.skip_reason is not None:
+                rows.append(f"Ticket {plan.ticket}: SKIPPED — {plan.skip_reason}. No request sent.")
+                continue
+            if preview.action in {"close_third", "close_half", "close_all"}:
+                try:
+                    receipt = self.executor.close_position(
+                        plan, approved_positions[plan.ticket], action_id=action_id,
+                    )
+                except Exception:
+                    receipt = None
+                    try:
+                        self.recovery_journal.record_ticket(
+                            action_id, plan.ticket, state="UNRESOLVED",
+                            evidence="executor raised; dispatch boundary cannot be established",
+                        )
+                    except CloseJournalError:
+                        pass
+                    rows.append(f"Ticket {plan.ticket}: UNCERTAIN — executor outcome unavailable; reconciliation required.")
+                    unresolved = True
+                    receipt = None
+                if receipt is None:
+                    pass
+                elif receipt.kind == "verified":
+                    rows.append(
+                        f"Ticket {plan.ticket}: VERIFIED close {receipt.closed_volume} lots; "
+                        f"requested {plan.requested_volume} ({plan.requested_percentage}%), "
+                        f"remaining {receipt.remaining_volume if receipt.remaining_volume is not None else 'unavailable'} lots."
+                    )
+                elif receipt.kind == "partial":
+                    actual_pct = (receipt.closed_volume / plan.volume * Decimal("100")) if receipt.closed_volume else Decimal("0")
+                    rows.append(
+                        f"Ticket {plan.ticket}: PARTIAL verified close {receipt.closed_volume} lots "
+                        f"({actual_pct.quantize(Decimal('0.01'))}%); planned {plan.planned_volume}; "
+                        f"remaining {receipt.remaining_volume if receipt.remaining_volume is not None else 'unavailable'} lots; "
+                        "no automatic retry."
+                    )
+                elif receipt.kind == "rejected":
+                    rows.append(f"Ticket {plan.ticket}: REJECTED — {receipt.reason}; no retry sent.")
+                else:
+                    rows.append(f"Ticket {plan.ticket}: UNCERTAIN — {receipt.reason}; reconciliation required.")
+                    unresolved = True
+            else:
+                be_plan = plans_by_ticket.get(plan.ticket)
+                if be_plan is None or not be_plan.eligible or be_plan.target_price is None:
+                    reason = be_plan.reason if be_plan is not None else "stop plan unavailable"
+                    rows.append(f"Ticket {plan.ticket}: SKIPPED — {reason}. No request sent.")
+                    continue
+                current = approved_positions[plan.ticket]
+                if be_plan.already_protected:
+                    self.recovery_journal.record_be(
+                        action_id, plan.ticket, state="VERIFIED",
+                        evidence="fresh preflight confirms existing SL is equally or more protective",
+                        verified_stop_loss=current.stop_loss,
+                    )
+                    rows.append(
+                        f"Ticket {plan.ticket}: VERIFIED no-op; current SL {current.stop_loss} is already "
+                        f"equally or more protective than {be_plan.target_price}. TP unchanged."
+                    )
+                    continue
+                try:
+                    receipt = self.executor.modify_sl(
+                        current, be_plan.target_price, action_id=action_id,
+                    )
+                except Exception:
+                    try:
+                        self.recovery_journal.record_be(
+                            action_id, plan.ticket, state="UNRESOLVED",
+                            evidence="executor raised; SL dispatch outcome cannot be established",
+                        )
+                    except CloseJournalError:
+                        pass
+                    receipt = None
+                if receipt is None:
+                    rows.append(f"Ticket {plan.ticket}: UNCERTAIN SL outcome; no retry sent; reconciliation required.")
+                    unresolved = True
+                elif receipt.kind == "verified":
+                    rows.append(
+                        f"Ticket {plan.ticket}: VERIFIED SL {current.stop_loss} → {receipt.value}; TP unchanged."
+                    )
+                elif receipt.kind == "rejected":
+                    rows.append(f"Ticket {plan.ticket}: REJECTED — {receipt.reason}; no retry sent.")
+                else:
+                    rows.append(f"Ticket {plan.ticket}: UNCERTAIN — {receipt.reason}; reconciliation required.")
+                    unresolved = True
+            if unresolved:
+                for later in preview.plans[index + 1:]:
+                    rows.append(f"Ticket {later.ticket}: NOT PROCESSED — batch halted for reconciliation.")
+                    try:
+                        if preview.action in {"close_third", "close_half", "close_all"} and later.skip_reason is None:
+                            self.recovery_journal.record_ticket(
+                                action_id, later.ticket, state="NOT_PROCESSED",
+                                evidence="batch halted after uncertain broker outcome",
+                            )
+                        elif later.skip_reason is None:
+                            self.recovery_journal.record_be(
+                                action_id, later.ticket, state="NOT_PROCESSED",
+                                evidence="batch halted after uncertain broker outcome",
+                            )
+                    except CloseJournalError:
+                        pass
+                break
+        self.recovery_journal.finish(action_id, state="UNRESOLVED" if unresolved else "COMPLETED")
+        return rows
+
     async def _execute_be_now_batch(self, preview: ClosePreview, action_id: str) -> list[str]:
         assert self.simulator is not None
         assert self.recovery_journal is not None
@@ -1034,8 +1268,12 @@ class ClosePreviewHandler:
                                 same_targets = False
                                 break
                     latest_by_ticket = {item.ticket: item for item in latest}
+                    expected_plans = tuple(
+                        replace(identity, stop_loss=applied_stop_targets.get(identity.ticket, identity.stop_loss))
+                        for identity in preview.plans
+                    )
                     same_identity = same_membership and _manifest_matches(
-                        preview.plans, latest_by_ticket,
+                        preview.plans, latest_by_ticket, expected_stops=applied_stop_targets,
                     )
                     same_inputs = len(latest_fixtures) == len(preview.be_fixtures)
                     if same_inputs:
@@ -1057,7 +1295,7 @@ class ClosePreviewHandler:
                                 same_inputs = False
                                 break
                     if not (
-                        same_identity and latest_plans == preview.plans
+                        same_identity and latest_plans == expected_plans
                         and same_targets and same_inputs
                     ):
                         raise ValueError("basket state changed")
@@ -1280,14 +1518,20 @@ class ClosePreviewHandler:
             await message.reply_text(text)
 
 
-def _manifest_matches(plans: tuple[TicketPlan, ...], current: dict[int, PositionSnapshot]) -> bool:
+def _manifest_matches(
+    plans: tuple[TicketPlan, ...],
+    current: dict[int, PositionSnapshot],
+    *, expected_stops: dict[int, Decimal | None] | None = None,
+) -> bool:
     for plan in plans:
         position = current.get(plan.ticket)
         if position is None:
             return False
         if (position.position_id != plan.position_id or position.symbol != plan.symbol
                 or position.direction != plan.direction or position.volume != plan.volume
-                or position.origin != plan.origin):
+                or position.origin != plan.origin
+                or position.stop_loss != (expected_stops or {}).get(plan.ticket, plan.stop_loss)
+                or position.take_profit != plan.take_profit):
             return False
     return True
 
@@ -1306,6 +1550,8 @@ def _identity_plan(position: PositionSnapshot) -> TicketPlan:
         planned_percentage=None,
         remaining_volume=position.volume,
         skip_reason=None,
+        stop_loss=position.stop_loss,
+        take_profit=position.take_profit,
     )
 
 
@@ -1332,9 +1578,12 @@ def _parse_action_button(data: str) -> CloseAction | None:
 
 
 def _format_preview(preview: ClosePreview) -> str:
+    simulated = preview.environment in {"local", "local-mock"}
     lines = [
-        f"SIMULATED PREVIEW — {ACTION_LABELS[preview.action]} {preview.symbol} in {preview.environment}.",
-        "Proposed manual-only scope is pending owner approval. No real execution is enabled.",
+        f"{('SIMULATED ' if simulated else '')}PREVIEW — "
+        f"{ACTION_LABELS[preview.action]} {preview.symbol} in {preview.environment}.",
+        "Confirmed ticket scope (manual or verified EA origin only): "
+        + (", ".join(str(plan.ticket) for plan in preview.plans) or "none") + ".",
     ]
     if preview.action == "set_sl" and preview.be_plans:
         target = preview.requested_price
@@ -1364,7 +1613,7 @@ def _format_preview(preview: ClosePreview) -> str:
                 reason = be_plan.reason if be_plan is not None else "breakeven fixture unavailable"
                 lines.append(f"Ticket {close_plan.ticket}: BE unavailable — {reason}.")
             else:
-                current_sl = fixture.stop_loss if fixture is not None else None
+                current_sl = fixture.stop_loss if fixture is not None else close_plan.stop_loss
                 proposed_sl = "unchanged" if be_plan.already_protected else _fmt(be_plan.target_price)
                 state = "unchanged (already more protective)" if be_plan.already_protected else "eligible"
                 lines.append(
@@ -1383,7 +1632,7 @@ def _format_preview(preview: ClosePreview) -> str:
                     f"current SL {_fmt(current_sl)} → proposed SL {proposed_sl}."
                 )
         elif preview.action == "set_sl":
-            current_sl = fixture.stop_loss if fixture is not None else None
+            current_sl = fixture.stop_loss if fixture is not None else close_plan.stop_loss
             if be_plan is None or not be_plan.eligible:
                 reason = be_plan.reason if be_plan is not None else "quote/spec fixture unavailable"
                 lines.append(f"Ticket {close_plan.ticket}: skipped — {reason}.")

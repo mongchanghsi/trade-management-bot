@@ -2,14 +2,14 @@
 
 Use this checklist with the project revision you intend to run on Windows. Mark each bullet **Pass**, **Fail**, or **Blocked**. A scenario without a suitable fixture is blocked. Record the revision, Python and MT5 versions, mode, and expected versus actual result. Redact tokens, login IDs, private paths, and position details from shared evidence.
 
-Current offline verification for this change is recorded in `docs/REVIEW_LOG.md`. Local Telegram write commands remain mock-only. A narrow MT5 executor has fake-binding unit tests but is not connected to Telegram command handlers, so UAT/prod writes are not available. No live account or real write was used.
+Current offline verification for this change is recorded in `docs/REVIEW_LOG.md`. The normal application factory now wires UAT broker reads and confirmed write handlers to the narrow MT5 executor. Handler tests use a fake MT5 binding and do not establish Windows or broker acceptance. No live account, Telegram service, or real write was used. See the [command matrix](docs/COMMAND_MATRIX.md).
 
 ## Environment selection and legacy migration
 
 - `TRADE_MANAGER_ENVIRONMENT` is required and case-insensitive: `local`, `uat`, or `prod`. Legacy `local-mock` is an alias normalized to `local`.
 - `local` selects the mock provider, requires no MT5 package or MT5 identity settings, and labels STATUS `SIMULATED`.
-- `uat` selects the Windows MT5 provider and rejects any account that is not the configured demo account. Real write commands remain unavailable until command integration and demo acceptance.
-- `prod` selects the Windows MT5 provider and rejects any account that is not the configured live account. `TRADE_MANAGER_PROD_WRITES_ENABLED` defaults false and only configures a future gate; it does not make write commands available in this revision.
+- `uat` selects the Windows MT5 provider and rejects any account that is not the configured demo account. Broker-backed `/risk` and `/calc` and confirmed `/tp`, `/sl`, BE NOW and close flows are wired; actual Windows demo acceptance remains pending.
+- `prod` selects the Windows MT5 provider and rejects any account that is not the configured live account. Read-only `/status`, `/risk`, and `/calc` work independently of the write flag. Writes default off and require the explicit production flag; do not enable it as part of this validation.
 - `TRADE_MANAGER_PROVIDER` is optional and deprecated. Remove it from existing `.env` files. If retained temporarily, `mock` agrees only with `local`; `mt5-demo` agrees with `uat` or `prod`. A conflict stops startup and gives a migration error. The provider is derived from the environment.
 - For local, copy `.env.example`, set Telegram credentials privately, and use `TRADE_MANAGER_SYMBOL=MOCK_GOLD`. For UAT/prod, use separate private configuration, terminal/data paths, bot token, cursor, logs, and state paths. See `docs/DEPLOYMENT.md` for Windows identity collection.
 
@@ -71,7 +71,7 @@ TELEGRAM_ALLOWED_USER_IDS=<your numeric user ID>
 - [ ] **Populated STATUS.** In your allowlisted private chat send `/status`. Expect an immediate compact list with no action buttons or confirm prompt. Compare direction, lots, entry, SL, TP, floating P/L, and count against MT5 for all matching positions. P/L can move between checks. Record this as blocked if no populated fixture is available.
 - [ ] **Exact symbol and empty result.** If the terminal has unrelated positions, verify those are excluded. When no positions match, expect the empty response rather than a connection error.
 - [ ] **Fresh read.** Send `/status` twice when MT5's values have changed and compare each result with the terminal at that time. Do not place an order to create a test fixture.
-- [ ] **Read-only boundary.** Send `/start`, then try the trade-action slash commands, including close, BE, `/tp`, and `/sl`. Expect trade actions to be unavailable or unregistered in demo and no changes to MT5 positions, orders, SL, or TP. Treat `/risk` and `/calc` as mock-only until the checkout documents a verified demo implementation.
+- [ ] **Read-only checks first.** Complete the Phase 2 identity, data-path, symbol, populated/empty, disconnect/recovery, and cursor checklist before any demo write. `/status`, `/risk`, and `/calc` use the bound broker and never fall back to fixtures. `/risk` may correctly return Unavailable because the future used-margin model is not validated; `/calc` states known swap and excludes commission/fees.
 - [ ] **Unauthorized access.** Test from a non-allowlisted account and from a group. Expect no position data and no actionable panel.
 - [ ] **Identity mismatch.** Stop the bot. Temporarily change one expected field at a time, such as build, login, server, data folder, or symbol. Relaunch against the same isolated demo terminal. Expect startup refusal or an unavailable response with no data and no mock fallback. Restore the field and verify a successful read. Do not connect to a live account to test rejection.
 - [ ] **Disconnect and recovery.** Follow the isolated terminal disconnect procedure in the deployment guide. Confirm reads report unavailable when the terminal is genuinely disconnected. Restore the connection and verify a fresh read. If the integration automatically reconnects or relaunches the terminal, record what happened and leave the failure case blocked unless reproduced.
@@ -85,6 +85,17 @@ These are configuration/read-boundary checks for a separately authorized product
 ## 3. Manual action tests in mock mode
 
 Use a separate checkout or runtime folder, bot configuration, cursor, logs, and journal. Set `TRADE_MANAGER_ENVIRONMENT=local` and `TRADE_MANAGER_SYMBOL=MOCK_GOLD`; omit `TRADE_MANAGER_PROVIDER`. Start the same Python entry point. Use the documented fixture selector or arrange a fixture through test setup. Reinitialize synthetic positions between destructive scenarios such as simulated CLOSE ALL. Preserve any unresolved recovery journal for diagnosis.
+
+## 4. UAT write acceptance (separately authorized demo only)
+
+Do not run this section until Section 2 passes on the isolated Windows demo terminal and the owner explicitly authorizes a demo mutation. Local fake-binding tests are not demo acceptance.
+
+- [ ] Confirm no unresolved journal entry and verify the UAT process/account/symbol once more.
+- [ ] Begin with the [first manual `/tp` procedure](docs/COMMAND_MATRIX.md#first-manual-uat-tp-test) using one existing owner-selected demo position and `/tp <TP1> <TP2> <TP3>`.
+- [ ] Confirm the preview lists only the approved verified-origin ticket(s), saved split, current/proposed TP and unchanged SL. Assert there were no order requests before Confirm.
+- [ ] Confirm once. Compare the handler's VERIFIED result with MT5 and a subsequent `/status`. Record Pass/Fail/Blocked per-ticket. Do not retry a rejected or uncertain request; unresolved journal state blocks more writes.
+- [ ] Repeat only after the previous action is reviewed, for `/sl`, BE NOW and each close fraction/full-close command individually. Do not test basket or compound cost-adjusted BE; those remain blocked until broker cost attribution is approved and proven.
+- [ ] Production writes remain off. No live acceptance is part of UAT.
 
 ### Telegram panel and confirmation
 

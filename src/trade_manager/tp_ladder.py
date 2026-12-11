@@ -21,6 +21,10 @@ from .close_recovery import CloseCommandReplay, CloseJournalError, CloseRecovery
 from .config import AppConfig
 from .models import PositionProvider, PositionSnapshot
 from .mock_execution import MockCloseSimulator
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .mt5_execution import MT5TradeExecutor
 
 DEFAULT_SPLIT = (50, 30, 20)
 HANDLER_KEY = "tp_ladder_handler"
@@ -134,6 +138,8 @@ class BatchTicketPlan:
     direction: str
     volume: Decimal
     current_take_profit: Decimal | None
+    current_stop_loss: Decimal | None
+    origin: str
     target_index: int
     target: Decimal
 
@@ -169,6 +175,7 @@ class TPLadderHandler:
         self, config: AppConfig, provider: PositionProvider, *, rules: VolumeRules | None = None,
         simulator: MockCloseSimulator | None = None,
         recovery_journal: CloseRecoveryJournal | None = None,
+        executor: MT5TradeExecutor | None = None,
         clock=time.monotonic,
     ) -> None:
         self.config = config
@@ -176,6 +183,7 @@ class TPLadderHandler:
         self.clock = clock
         self.simulator = simulator
         self.recovery_journal = recovery_journal
+        self.executor = executor
         self.rules = rules or VolumeRules(config.symbol, Decimal("0.01"), Decimal("100"), Decimal("0.01"))
         if self.rules.symbol != config.symbol:
             raise ValueError("TP ladder volume rules must match the configured symbol")
@@ -209,8 +217,8 @@ class TPLadderHandler:
         if not self._authorized(user.id, chat.type):
             await message.reply_text("This command is available only to the authorized user in a private chat.")
             return
-        if not self._mock_enabled():
-            await message.reply_text("TP planning is available only for local simulated positions.")
+        if not self._planning_enabled():
+            await message.reply_text("TP batch is unavailable: no configured plan provider and executor. No request was sent.")
             return
         if not context.args:
             try:
@@ -452,8 +460,8 @@ class TPLadderHandler:
         message: object,
         targets: tuple[Decimal, Decimal, Decimal],
     ) -> None:
-        if self.config.provider_mode != "mock" or not self.provider.is_simulated:
-            await message.reply_text("Batch TP assignment is available only for local simulated positions.")
+        if not self._planning_enabled():
+            await message.reply_text("Batch TP assignment is unavailable in this environment.")
             return
         wizard = LadderWizard(
             user_id=user_id,
@@ -468,9 +476,9 @@ class TPLadderHandler:
     async def _build_batch_assignment(
         self, message: object, user_id: int, chat_id: int, wizard: LadderWizard
     ) -> None:
-        if not self._mock_enabled():
+        if not self._planning_enabled():
             self._wizards.pop((user_id, chat_id), None)
-            await message.reply_text("Batch TP assignment is available only for local simulated positions.")
+            await message.reply_text("Batch TP assignment is unavailable in this environment.")
             return
         try:
             positions = self._fresh_positions()
@@ -480,7 +488,7 @@ class TPLadderHandler:
             return
         if not positions:
             self._wizards.pop((user_id, chat_id), None)
-            await message.reply_text("No exact-symbol simulated positions are open.")
+            await message.reply_text(f"No exact-symbol positions are open for {self.config.symbol}.")
             return
         sides = {position.direction for position in positions if position.direction in {"BUY", "SELL"}}
         if len(sides) > 1:
@@ -511,9 +519,9 @@ class TPLadderHandler:
         side: str,
         split: tuple[int, int, int],
     ) -> None:
-        if not self._mock_enabled():
+        if not self._planning_enabled():
             self._wizards.pop((user_id, chat_id), None)
-            await message.reply_text("Batch TP assignment is available only for local simulated positions.")
+            await message.reply_text("Batch TP assignment is unavailable in this environment.")
             return
         targets = wizard.targets
         if targets is None:
@@ -526,11 +534,35 @@ class TPLadderHandler:
             await message.reply_text(f"Batch TP preview declined: {error}. No plan was created.")
             return
 
-        eligible, ineligible = _eligible_batch_positions(positions, side, targets, self.rules)
+        if self.executor is not None:
+            try:
+                self.rules = self.executor.volume_rules(self.config.symbol)
+            except Exception:
+                await message.reply_text("Batch TP preview unavailable: verified broker volume rules could not be read.")
+                return
+
+        eligible, ineligible = _eligible_batch_positions(
+            positions, side, targets, self.rules, allow_ea=self.executor is not None,
+        )
         if not eligible:
             self._wizards.pop((user_id, chat_id), None)
             await message.reply_text(_no_eligible_text(ineligible))
             return
+        if self.executor is not None:
+            target_indexes, _ = assign_whole_tickets(eligible, split)
+            invalid = None
+            for position, target_index in zip(eligible, target_indexes):
+                reason = self.executor.validate_take_profit_context(
+                    position.symbol, position.direction, targets[target_index],
+                )
+                if reason:
+                    invalid = (position.ticket, reason)
+                    break
+            if invalid is not None:
+                await message.reply_text(
+                    f"Batch TP preview declined: ticket {invalid[0]} target violates broker tick, stop, or freeze constraints."
+                )
+                return
         try:
             target_indexes, assigned_volumes = assign_whole_tickets(eligible, split)
         except ValueError as error:
@@ -548,6 +580,8 @@ class TPLadderHandler:
                 direction=position.direction,
                 volume=position.volume,
                 current_take_profit=position.take_profit,
+                current_stop_loss=position.stop_loss,
+                origin=position.origin,
                 target_index=target_index,
                 target=targets[target_index],
             )
@@ -595,8 +629,8 @@ class TPLadderHandler:
     async def _confirm_batch(self, update: Update, data: str) -> None:
         query, user, chat = update.callback_query, update.effective_user, update.effective_chat
         assert query is not None and user is not None and chat is not None
-        if not self._mock_enabled():
-            await query.answer("Batch TP plans are available only in mock mode.", show_alert=True)
+        if not self._planning_enabled():
+            await query.answer("Batch TP is unavailable in this environment.", show_alert=True)
             return
         if query.message is None:
             await query.answer("This batch plan cannot be confirmed from this message.", show_alert=True)
@@ -615,7 +649,16 @@ class TPLadderHandler:
         await query.answer("Revalidating the approved ticket assignments.")
         try:
             positions = self._fresh_positions()
+            if self.executor is not None:
+                self.rules = self.executor.volume_rules(self.config.symbol)
             _revalidate_batch(preview, positions, self.rules)
+            if self.executor is not None:
+                for assignment in preview.assignments:
+                    reason = self.executor.validate_take_profit_context(
+                        assignment.symbol, assignment.direction, assignment.target,
+                    )
+                    if reason:
+                        raise ValueError("broker TP constraints changed")
         except Exception:
             await query.message.reply_text(
                 "Batch TP confirmation rejected: a previewed ticket, volume, current TP, or quote changed. Send /tp for a fresh preview."
@@ -623,6 +666,9 @@ class TPLadderHandler:
             return
         if len({p.direction for p in positions if p.direction in {"BUY", "SELL"}}) > 1:
             await query.message.reply_text("Action could not be performed: both BUY and SELL positions are open.")
+            return
+        if self.executor is not None:
+            await query.message.reply_text(self._execute_mt5_tp_batch(preview, positions))
             return
         if self.simulator is not None and self.recovery_journal is not None:
             await query.message.reply_text(self._execute_mock_tp_batch(preview, positions))
@@ -732,6 +778,73 @@ class TPLadderHandler:
         if not unresolved:
             self.confirmed_batch_plans.append(preview)
         return "SIMULATED batch TP results. No real trade or MT5 write occurred.\n" + "\n".join(rows)
+
+    def _execute_mt5_tp_batch(
+        self, preview: BatchTPPreview, positions: tuple[PositionSnapshot, ...],
+    ) -> str:
+        assert self.executor is not None and self.recovery_journal is not None
+        if self.recovery_journal.block_message:
+            return self.recovery_journal.block_message
+        action_id = hashlib.sha256(preview.token.encode("utf-8")).hexdigest()
+        by_ticket = {item.ticket: item for item in positions if item.symbol == preview.symbol}
+        plans = tuple(TicketPlan(
+            ticket=item.ticket, position_id=item.position_id, symbol=item.symbol,
+            direction=item.direction, volume=item.volume, origin=item.origin,
+            requested_volume=None, requested_percentage=Decimal("0"),
+            planned_volume=None, planned_percentage=None, remaining_volume=item.volume,
+            skip_reason=None, stop_loss=item.stop_loss, take_profit=item.take_profit,
+        ) for assignment in preview.assignments for item in (by_ticket[assignment.ticket],))
+        try:
+            self.recovery_journal.prepare(
+                action_id=action_id, confirmation_digest=action_id,
+                user_id=preview.user_id, chat_id=preview.chat_id,
+                environment=preview.environment, action="set_tp", symbol=preview.symbol,
+                tickets=plans,
+            )
+        except (CloseCommandReplay, CloseJournalError):
+            return "Broker TP batch blocked: recovery intent could not be recorded. No request was sent."
+
+        rows: list[str] = []
+        unresolved = False
+        for index, assignment in enumerate(preview.assignments):
+            current = by_ticket[assignment.ticket]
+            try:
+                receipt = self.executor.modify_tp(current, assignment.target, action_id=action_id)
+            except Exception:
+                receipt = None
+                try:
+                    self.recovery_journal.record_be(
+                        action_id, assignment.ticket, state="UNRESOLVED",
+                        evidence="executor raised; TP dispatch outcome cannot be established",
+                    )
+                except CloseJournalError:
+                    pass
+            if receipt is not None and receipt.kind == "verified":
+                rows.append(
+                    f"Ticket {assignment.ticket}: TP VERIFIED {current.take_profit} → {assignment.target}; "
+                    f"SL {current.stop_loss} unchanged; {current.volume} lots."
+                )
+            elif receipt is not None and receipt.kind == "rejected":
+                rows.append(f"Ticket {assignment.ticket}: TP REJECTED — {receipt.reason}; no retry sent.")
+            else:
+                rows.append(f"Ticket {assignment.ticket}: TP UNCERTAIN — no retry; reconciliation required.")
+                unresolved = True
+            if unresolved:
+                for later in preview.assignments[index + 1:]:
+                    rows.append(f"Ticket {later.ticket}: NOT PROCESSED — batch halted for reconciliation.")
+                    try:
+                        self.recovery_journal.record_be(
+                            action_id, later.ticket, state="NOT_PROCESSED",
+                            evidence="batch halted after uncertain broker TP result",
+                        )
+                    except CloseJournalError:
+                        pass
+                break
+        try:
+            self.recovery_journal.finish(action_id, state="UNRESOLVED" if unresolved else "COMPLETED")
+        except CloseJournalError:
+            rows.append("TP batch completion could not be recorded; reconcile before another write.")
+        return f"{self.config.environment.upper()} batch TP results. No position was opened, closed, or monitored.\n" + "\n".join(rows)
 
     async def _cancel_batch(self, update: Update, data: str) -> None:
         query, user, chat = update.callback_query, update.effective_user, update.effective_chat
@@ -875,6 +988,13 @@ class TPLadderHandler:
             and self.provider.is_simulated
         )
 
+    def _planning_enabled(self) -> bool:
+        if self._mock_enabled():
+            return True
+        if self.executor is None or self.config.environment not in {"uat", "prod"}:
+            return False
+        return self.config.environment == "uat" or self.config.prod_writes_enabled
+
     @staticmethod
     def _settings_text(split: tuple[int, int, int]) -> str:
         return f"TP1: {split[0]}%\nTP2: {split[1]}%\nTP3: {split[2]}%"
@@ -934,6 +1054,7 @@ def _eligible_batch_positions(
     side: str,
     targets: tuple[Decimal, Decimal, Decimal],
     rules: VolumeRules,
+    *, allow_ea: bool = False,
 ) -> tuple[tuple[PositionSnapshot, ...], tuple[BatchIneligible, ...]]:
     counts: dict[int, int] = {}
     for position in positions:
@@ -947,6 +1068,8 @@ def _eligible_batch_positions(
             reason = "invalid ticket"
         elif counts[position.ticket] > 1:
             reason = "duplicate ticket in fresh snapshot"
+        elif position.origin != "manual" and not (allow_ea and position.origin == "ea"):
+            reason = "position origin cannot be verified"
         elif position.direction not in {"BUY", "SELL"}:
             reason = "invalid position side"
         elif position.direction != side:
@@ -1011,6 +1134,8 @@ def _revalidate_batch(
             or position.direction != preview.side
             or position.volume != assignment.volume
             or position.take_profit != assignment.current_take_profit
+            or position.stop_loss != assignment.current_stop_loss
+            or position.origin != assignment.origin
             or assignment.target != preview.targets[assignment.target_index]
         ):
             raise ValueError("approved ticket state changed")
@@ -1021,9 +1146,11 @@ def _revalidate_batch(
 
 def _format_batch_preview(preview: BatchTPPreview) -> str:
     lines = [
-        "SIMULATED BATCH TP ASSIGNMENT PREVIEW",
+        f"{('SIMULATED ' if preview.environment in {'local', 'local-mock'} else '')}BATCH TP ASSIGNMENT PREVIEW",
+        f"Environment: {preview.environment}",
         f"{preview.symbol} · {preview.side} · {_fmt(preview.total_volume)} eligible lots",
         f"Saved split: TP1 {preview.split[0]}% · TP2 {preview.split[1]}% · TP3 {preview.split[2]}%",
+        "Confirmed tickets: " + ", ".join(str(item.ticket) for item in preview.assignments),
     ]
     exact_split = True
     for index, target in enumerate(preview.targets):
@@ -1044,7 +1171,8 @@ def _format_batch_preview(preview: BatchTPPreview) -> str:
         for item in group:
             lines.append(
                 f"Ticket {item.ticket}: TP {_display_level(item.current_take_profit)} → "
-                f"{_fmt(item.target)} · {_fmt(item.volume)} lots"
+                f"{_fmt(item.target)} · {_fmt(item.volume)} lots · {item.origin} origin · "
+                f"SL {_display_level(item.current_stop_loss)} unchanged"
             )
         if not matched:
             lines.append("Split not matched exactly for this target.")
@@ -1052,7 +1180,11 @@ def _format_batch_preview(preview: BatchTPPreview) -> str:
     if preview.ineligible:
         lines.append("\nIneligible tickets:")
         lines.extend(f"Ticket {item.ticket}: {item.reason}." for item in preview.ineligible)
-    lines.append("\nConfirm to save this simulated batch plan. No TP will be changed and no positions will be closed.")
+    lines.append(
+        "\nConfirm to simulate this batch plan. No TP will be changed and no positions will be closed."
+        if preview.environment in {"local", "local-mock"}
+        else "\nConfirm to apply these TP-only updates to the listed tickets. SL and volume must remain unchanged."
+    )
     return "\n".join(lines)
 
 

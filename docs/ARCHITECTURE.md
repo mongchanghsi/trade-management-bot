@@ -2,7 +2,7 @@
 
 ## Current real-write status
 
-The Windows MT5 read provider remains isolated from the new `MT5TradeExecutor`. The executor exposes only ticket-specific close, SL and TP methods and is tested with an injected fake binding. It is not constructed or passed by `main.py`; current Telegram handlers continue to require the local simulator. Do not infer UAT/prod write support from the presence of this adapter class. Production's opt-in defaults off and does not make a command path reachable.
+The read provider remains separate from `MT5TradeExecutor`. The normal application factory injects the executor in UAT and, only when `TRADE_MANAGER_PROD_WRITES_ENABLED=true`, production. UAT command wiring has offline fake-binding integration coverage; Windows demo acceptance remains pending. Production writes remain disabled by default and were not exercised. Basket BE and compound cost-adjusted BE remain blocked in MT5 mode pending broker cost evidence. The factory rejects mismatched provider/executor identity configuration.
 
 ## System context
 
@@ -46,7 +46,7 @@ Every operation begins with authorization. STATUS performs one immediate fresh r
 
 MetaQuotes documents Python integration as interprocess communication to an MT5 terminal. The Phase 2 adapter calls only `initialize`, `shutdown`, `terminal_info`, `account_info`, `version`, `symbol_info`, and `positions_get(symbol=...)`. The raw optional package is imported only by the Windows adapter and is never passed to the Telegram or application layer. The binding protocol contains no trade submission, stop modification, order, history, or profit-calculation methods. `positions_get` returning `None` is an error; an empty sequence is a valid empty result. Commission remains unavailable because the approved read surface does not establish its position-level value.
 
-Only SL may be changed; preserve current TP in any SL/TP request and verify it remains unchanged. Position close requests must identify `position` ticket and use the opposite direction solely to reduce/close that exact position. Netting versus hedging differences require demo validation: hedging can have multiple positions per symbol; netting has one aggregated position. Mutations on netting accounts are disabled until a broker-tested no-reversal control addresses the non-atomic read/send race. No close-by request is permitted.
+Existing positions may be reduced/closed or have SL/TP updated, only through fixed ticket-specific executor methods and explicit confirmed previews. A close request identifies the `position` ticket and opposite direction with a bounded reduction volume. SL changes preserve TP; TP changes preserve SL. Origin CLIENT/MOBILE/WEB is treated as manual and EXPERT as EA; all other/missing reasons are skipped as ambiguous. This mapping requires broker evidence. Netting mutations remain disabled pending no-reversal proof. No API for opening, increasing, reversing, pending orders, or close-by is exposed.
 
 ## Environment isolation
 

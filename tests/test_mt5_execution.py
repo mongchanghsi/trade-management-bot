@@ -22,6 +22,7 @@ class FakeWriteBinding:
     ACCOUNT_MARGIN_MODE_RETAIL_NETTING, ACCOUNT_MARGIN_MODE_EXCHANGE = 0, 1
     ACCOUNT_MARGIN_MODE_RETAIL_HEDGING = 2
     POSITION_TYPE_BUY, POSITION_TYPE_SELL = 0, 1
+    POSITION_REASON_CLIENT, POSITION_REASON_EXPERT = 0, 3
     ORDER_TYPE_BUY, ORDER_TYPE_SELL = 0, 1
     DEAL_TYPE_BUY, DEAL_TYPE_SELL = 0, 1
     TRADE_ACTION_DEAL, TRADE_ACTION_SLTP = 1, 6
@@ -41,7 +42,9 @@ class FakeWriteBinding:
             ticket=98765, identifier=45678, symbol="XAUUSD.demo", type=self.POSITION_TYPE_BUY,
             volume=1.0, price_open=2310.0, price_current=2312.5, sl=2300.0, tp=2320.0,
             profit=2.5, swap=0.0,
+            reason=self.POSITION_REASON_CLIENT,
         )
+        self.extra_positions: list[Any] = []
         self.sent: list[dict[str, Any]] = []
         self.deals: tuple[Any, ...] | None = ()
         self.check_result = SimpleNamespace(retcode=0)
@@ -63,7 +66,8 @@ class FakeWriteBinding:
                                trade_exemode=self.SYMBOL_TRADE_EXECUTION_MARKET)
     def symbol_info_tick(self, _symbol: str) -> Any: return SimpleNamespace(bid=2312.5, ask=2312.6, time=1000)
     def positions_get(self, *, symbol: str) -> tuple[Any, ...]:
-        return (self.position,) if self.position is not None and self.position.symbol == symbol else ()
+        values = ([self.position] if self.position is not None else []) + self.extra_positions
+        return tuple(position for position in values if position.symbol == symbol)
     def order_check(self, _request: dict[str, Any]) -> Any:
         if self.during_check is not None:
             self.during_check(self)
@@ -72,16 +76,23 @@ class FakeWriteBinding:
         self.sent.append(dict(request))
         if self.send_result.retcode not in {self.TRADE_RETCODE_DONE, self.TRADE_RETCODE_DONE_PARTIAL}:
             return self.send_result
+        active = next(
+            item for item in ([self.position] if self.position is not None else []) + self.extra_positions
+            if item.ticket == request["position"]
+        )
         if request["action"] == self.TRADE_ACTION_DEAL:
-            self.position.volume -= request["volume"]
-            if self.position.volume == 0:
-                self.position = None
-            self.deals = (SimpleNamespace(order=222, symbol="XAUUSD.demo", position_id=45678,
+            active.volume -= request["volume"]
+            if active.volume == 0:
+                if active is self.position:
+                    self.position = None
+                else:
+                    self.extra_positions.remove(active)
+            self.deals = (SimpleNamespace(order=222, symbol="XAUUSD.demo", position_id=active.identifier,
                                           entry=self.DEAL_ENTRY_OUT, type=self.DEAL_TYPE_SELL,
                                           volume=request["volume"]),)
         else:
-            self.position.sl = request["sl"]
-            self.position.tp = request["tp"]
+            active.sl = request["sl"]
+            active.tp = request["tp"]
         if self.change_login_on_send:
             self.login += 1
         return self.send_result
@@ -118,7 +129,7 @@ def _prepare_close(journal: CloseRecoveryJournal, plan: TicketPlan, action_id: s
 def _prepare_stop(journal: CloseRecoveryJournal, position: Any, action: str = "set_sl") -> str:
     action_id = "b" * 64
     plan = TicketPlan(position.ticket, position.position_id, position.symbol, position.direction,
-                      position.volume, "ambiguous", None, Decimal("100"), None, None,
+                      position.volume, "manual", None, Decimal("100"), None, None,
                       position.volume, None)
     journal.prepare(action_id=action_id, confirmation_digest=action_id, user_id=1, chat_id=1,
                     environment="uat", action=action, symbol=position.symbol, tickets=(plan,))
@@ -128,7 +139,7 @@ def _prepare_stop(journal: CloseRecoveryJournal, position: Any, action: str = "s
 def test_ticket_close_is_reduction_only_and_correlated_with_deal_and_fresh_position(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     action_id = _prepare_close(journal, plan)
@@ -147,7 +158,7 @@ def test_ticket_close_is_reduction_only_and_correlated_with_deal_and_fresh_posit
 def test_full_close_targets_the_existing_ticket_volume_only(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("1"), Decimal("100"), Decimal("1"), Decimal("100"),
                       Decimal("0"), None)
     action_id = _prepare_close(journal, plan)
@@ -190,7 +201,7 @@ def test_modify_tp_preserves_existing_sl_and_records_tp_specific_recovery(tmp_pa
 def test_missing_correlated_deal_history_is_uncertain_not_retried(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     binding.history_unavailable = True
@@ -204,7 +215,7 @@ def test_preflight_rejection_prevents_dispatch(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
     binding.check_result = SimpleNamespace(retcode=10016)
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     action_id = _prepare_close(journal, plan)
@@ -215,7 +226,7 @@ def test_preflight_rejection_prevents_dispatch(tmp_path):
 def test_server_rejection_is_verified_against_unchanged_position(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     action_id = _prepare_close(journal, plan)
@@ -230,7 +241,7 @@ def test_server_rejection_is_verified_against_unchanged_position(tmp_path):
 def test_nonterminal_placed_result_is_unresolved_even_if_state_looks_unchanged(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     action_id = _prepare_close(journal, plan)
@@ -244,7 +255,7 @@ def test_nonterminal_placed_result_is_unresolved_even_if_state_looks_unchanged(t
 def test_account_change_after_dispatch_is_uncertain_and_journaled(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     action_id = _prepare_close(journal, plan)
@@ -267,7 +278,7 @@ def test_real_writes_reject_unsupported_account_mode_and_prod_default(tmp_path):
 def test_close_rejects_a_stale_ticket_before_any_dispatch(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     action_id = _prepare_close(journal, plan)
@@ -280,7 +291,7 @@ def test_close_rejects_a_stale_ticket_before_any_dispatch(tmp_path):
 def test_ticket_change_during_order_check_is_caught_before_dispatch(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     action_id = _prepare_close(journal, plan)
@@ -293,7 +304,7 @@ def test_ticket_change_during_order_check_is_caught_before_dispatch(tmp_path):
 def test_account_change_during_order_check_prevents_dispatch(tmp_path):
     _, provider, binding, executor, journal = _setup(tmp_path)
     expected = provider.read_positions("XAUUSD.demo")[0]
-    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "ambiguous",
+    plan = TicketPlan(98765, 45678, "XAUUSD.demo", "BUY", Decimal("1"), "manual",
                       Decimal("0.5"), Decimal("50"), Decimal("0.5"), Decimal("50"),
                       Decimal("0.5"), None)
     action_id = _prepare_close(journal, plan)

@@ -23,6 +23,10 @@ class FakeMT5Binding:
     ACCOUNT_MARGIN_MODE_RETAIL_HEDGING = 2
     POSITION_TYPE_BUY = 0
     POSITION_TYPE_SELL = 1
+    POSITION_REASON_CLIENT = 0
+    POSITION_REASON_MOBILE = 1
+    POSITION_REASON_WEB = 2
+    POSITION_REASON_EXPERT = 3
 
     def __init__(self, terminal_dir: Path, data_dir: Path) -> None:
         self.terminal_dir = terminal_dir
@@ -230,6 +234,19 @@ def test_exact_symbol_filter_and_status_field_mapping(tmp_path):
     assert position.swap == Decimal("0.0")
     assert position.commission is None
     assert provider.is_simulated is False
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [(0, "manual"), (1, "manual"), (2, "manual"), (3, "ea"), (99, "ambiguous"), (None, "ambiguous")],
+)
+def test_position_origin_is_mapped_from_mt5_reason_or_remains_ambiguous(tmp_path, reason, expected):
+    provider, binding = make_provider(tmp_path)
+    binding.positions_result = (raw_position(reason=reason),)
+
+    position = provider.read_positions("XAUUSD.demo")[0]
+
+    assert position.origin == expected
 
 
 def test_unavailable_symbol_does_not_become_empty_positions(tmp_path):

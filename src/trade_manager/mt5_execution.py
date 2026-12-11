@@ -50,6 +50,7 @@ class MT5WriteReceipt:
     closed_volume: Decimal | None
     value: Decimal | None
     reason: str
+    remaining_volume: Decimal | None = None
 
 
 class MT5TradeExecutor:
@@ -74,6 +75,8 @@ class MT5TradeExecutor:
             raise ValueError("MT5 writes are disabled unless the verified account mode is retail_hedging")
         if config.environment == "prod" and not config.prod_writes_enabled:
             raise ValueError("production writes are disabled; explicit opt-in is required")
+        if _execution_identity(config) != _execution_identity(provider.config):
+            raise ValueError("MT5 provider identity does not match the executor environment")
         self.config = config
         self.provider = provider
         self._binding_obj = binding
@@ -137,6 +140,8 @@ class MT5TradeExecutor:
         current = self._fresh_ticket(expected.ticket)
         if not _same_identity(current, expected) or plan.ticket != current.ticket:
             return MT5WriteReceipt("rejected", None, None, "ticket changed after confirmation")
+        if current.origin not in {"manual", "ea"} or plan.origin != current.origin:
+            return MT5WriteReceipt("rejected", None, None, "position origin is ambiguous or differs from the approved ticket")
         if (
             plan.position_id != current.position_id
             or plan.symbol != current.symbol
@@ -230,12 +235,17 @@ class MT5TradeExecutor:
             return receipt
         after = self._fresh_ticket_or_none(current.ticket)
         observed = current.volume - (after.volume if after else Decimal("0"))
-        if observed != actual:
+        rules = self.volume_rules(current.symbol)
+        tolerance = rules.step / Decimal("1000000")
+        if abs(observed - actual) > tolerance:
             receipt = MT5WriteReceipt("uncertain", actual, None, "fresh position change disagrees with correlated deal volume")
             self._record_ticket(action_id, plan.ticket, "UNRESOLVED", receipt.reason, actual)
             return receipt
         kind = "verified" if actual == volume else "partial"
-        receipt = MT5WriteReceipt(kind, actual, None, "correlated close deal and fresh position state verified")
+        remaining = after.volume if after is not None else Decimal("0")
+        receipt = MT5WriteReceipt(
+            kind, actual, None, "correlated close deal and fresh position state verified", remaining,
+        )
         self._record_ticket(action_id, plan.ticket, "VERIFIED" if kind == "verified" else "PARTIAL", receipt.reason, actual)
         return receipt
 
@@ -252,6 +262,8 @@ class MT5TradeExecutor:
         current = self._fresh_ticket(expected.ticket)
         if not _same_identity(current, expected):
             return MT5WriteReceipt("rejected", None, None, "ticket changed after confirmation")
+        if current.origin not in {"manual", "ea"}:
+            return MT5WriteReceipt("rejected", None, None, "position origin cannot be verified")
         target = sl if label == "SL" else tp
         if target is None or not target.is_finite() or target <= 0:
             return MT5WriteReceipt("rejected", None, None, f"{label} target is invalid")
@@ -507,12 +519,30 @@ def _strict_positive_int(value: Any) -> int | None:
     return parsed if parsed > 0 and parsed == value else None
 
 
+def _execution_identity(config: AppConfig) -> tuple[object, ...]:
+    return (
+        config.environment,
+        config.provider_mode,
+        config.symbol,
+        config.mt5_terminal_exe,
+        config.mt5_expected_data_path,
+        config.mt5_expected_login,
+        config.mt5_expected_server,
+        config.mt5_expected_account_mode,
+        config.mt5_expected_terminal_build,
+        config.mt5_expected_package_version,
+        config.mt5_portable,
+        config.prod_writes_enabled,
+    )
+
+
 def _same_identity(left: PositionSnapshot, right: PositionSnapshot) -> bool:
     return (
         left.ticket == right.ticket
         and left.position_id == right.position_id
         and left.symbol == right.symbol
         and left.direction == right.direction
+        and left.origin == right.origin
         and left.volume == right.volume
         and left.entry_price == right.entry_price
         and left.stop_loss == right.stop_loss
@@ -526,6 +556,7 @@ def _same_trade_identity(left: PositionSnapshot, right: PositionSnapshot) -> boo
         and left.position_id == right.position_id
         and left.symbol == right.symbol
         and left.direction == right.direction
+        and left.origin == right.origin
         and left.volume == right.volume
         and left.entry_price == right.entry_price
     )

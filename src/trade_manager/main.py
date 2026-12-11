@@ -20,9 +20,12 @@ from .close_recovery import CloseRecoveryJournal
 from .mock_execution import MockCloseSimulator, SimulatedPositionBook
 from .mock_breakeven import MockBreakevenProvider, MockBreakevenStore
 from .mock_analysis import MockAnalysisHandler, register_analysis_handlers
+from .mock_analysis import BrokerAnalysisHandler
 from .mock_provider import MockPositionProvider, mock_fixture
 from .models import PositionProvider, PositionProviderUnavailable
 from .mt5_provider import WindowsMT5PositionProvider
+from .mt5_analysis import MT5BrokerAnalysis
+from .mt5_execution import MT5TradeExecutor
 from .polling import process_updates
 from .status import StatusHandler, register_status_handlers
 from .tp_ladder import TPLadderHandler, register_tp_ladder_handlers
@@ -36,7 +39,28 @@ def build_application(
     recovery_journal: CloseRecoveryJournal | None = None,
     breakeven_provider: MockBreakevenProvider | None = None,
     profit_calculator: LinearFixtureProfitCalculator | None = None,
+    executor: MT5TradeExecutor | None = None,
+    broker_analysis: MT5BrokerAnalysis | None = None,
 ) -> Application:
+    provider_config = getattr(provider, "config", None)
+    if executor is not None and (
+        not isinstance(provider_config, AppConfig)
+        or _write_identity(config) != _write_identity(provider_config)
+    ):
+        raise ValueError("MT5 provider identity does not match the application environment")
+    if executor is not None:
+        if executor.provider is not provider:
+            raise ValueError("MT5 executor must use the application's verified position provider")
+        if _write_identity(config) != _write_identity(executor.config):
+            raise ValueError("MT5 executor identity does not match the application environment")
+        if config.environment == "prod" and not config.prod_writes_enabled:
+            raise ValueError("production writes are disabled for this application")
+    if broker_analysis is not None and (
+        broker_analysis.provider is not provider
+        or not isinstance(provider_config, AppConfig)
+        or _write_identity(config) != _write_identity(provider_config)
+    ):
+        raise ValueError("broker analysis provider identity does not match the application environment")
     application = Application.builder().token(config.bot_token).updater(None).build()
     close_handler = ClosePreviewHandler(
         config,
@@ -51,6 +75,7 @@ def build_application(
         recovery_journal=recovery_journal,
         breakeven_provider=breakeven_provider,
         profit_calculator=profit_calculator,
+        executor=executor,
     )
     register_status_handlers(
         application,
@@ -58,6 +83,7 @@ def build_application(
             config,
             provider,
             action_buttons_enabled=close_handler.action_flows_enabled,
+            available_actions=close_handler.available_action_names,
         ),
     )
     register_close_preview_handlers(application, close_handler)
@@ -66,13 +92,36 @@ def build_application(
         TPLadderHandler(
             config, provider, rules=close_handler.rules,
             simulator=simulator, recovery_journal=recovery_journal,
+            executor=executor,
         ),
     )
-    register_analysis_handlers(
-        application,
-        MockAnalysisHandler(config, provider, breakeven_provider, profit_calculator),
-    )
+    if broker_analysis is not None:
+        register_analysis_handlers(application, BrokerAnalysisHandler(config, broker_analysis))
+    else:
+        register_analysis_handlers(
+            application,
+            MockAnalysisHandler(config, provider, breakeven_provider, profit_calculator),
+        )
     return application
+
+
+def _write_identity(config: AppConfig) -> tuple[object, ...]:
+    """Fields that must agree before a Telegram handler can dispatch an MT5 write."""
+
+    return (
+        config.environment,
+        config.provider_mode,
+        config.symbol,
+        config.mt5_terminal_exe,
+        config.mt5_expected_data_path,
+        config.mt5_expected_login,
+        config.mt5_expected_server,
+        config.mt5_expected_account_mode,
+        config.mt5_expected_terminal_build,
+        config.mt5_expected_package_version,
+        config.mt5_portable,
+        config.prod_writes_enabled,
+    )
 
 
 def create_position_provider(config: AppConfig) -> PositionProvider:
@@ -153,7 +202,9 @@ async def run_bot(config: AppConfig) -> None:
         simulator = None
         breakeven_provider = None
         profit_calculator = None
-        recovery_journal = None
+        recovery_journal = CloseRecoveryJournal(config.mock_close_journal_path)
+    executor = None
+    broker_analysis = None
     if isinstance(provider, WindowsMT5PositionProvider):
         try:
             provider.connect()
@@ -161,8 +212,20 @@ async def run_bot(config: AppConfig) -> None:
             # Keep STATUS available so an immediate read can report unavailable;
             # every read retries and revalidates identity before returning data.
             logging.getLogger(__name__).warning("MT5 demo provider unavailable at startup")
+        broker_analysis = MT5BrokerAnalysis(provider)
+        if config.environment == "uat" or (config.environment == "prod" and config.prod_writes_enabled):
+            try:
+                executor = MT5TradeExecutor(
+                    config, provider, recovery_journal=recovery_journal,
+                )
+            except Exception as error:
+                logging.getLogger(__name__).error(
+                    "event=mt5_executor_unavailable environment=%s reason=%s",
+                    config.environment, type(error).__name__,
+                )
     application = build_application(
-        config, provider, simulator, recovery_journal, breakeven_provider, profit_calculator
+        config, provider, simulator, recovery_journal, breakeven_provider, profit_calculator,
+        executor, broker_analysis,
     )
     await application.initialize()
     await application.start()

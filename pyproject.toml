@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=75,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xauusd-telegram-trade-manager"
+version = "0.1.0"
+description = "Confirmed, read-only STATUS for mock and Windows MT5 demo providers"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "python-telegram-bot==22.1",
+    "python-dotenv==1.1.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==8.4.2", "pytest-asyncio==1.2.0"]
+mt5-demo = ["MetaTrader5==5.0.6231; platform_system == 'Windows'"]
+
+[project.scripts]
+xauusd-status-bot = "trade_manager.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+

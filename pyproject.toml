@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "xauusd-telegram-trade-manager"
 version = "0.1.0"
-description = "Confirmed, read-only STATUS for mock and Windows MT5 demo providers"
+description = "Telegram trade management with mock workflows and a narrowly scoped MT5 executor"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "python-telegram-bot==22.1",

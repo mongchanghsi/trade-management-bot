@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 JournalAction = Literal[
     "close_third", "close_half", "close_all", "be_now", "basket_be", "set_sl", "close_30_be", "close_half_be",
-    "close_third_be",
+    "close_third_be", "set_tp",
 ]
 
 JOURNAL_VERSION = 1
@@ -49,7 +49,7 @@ class CloseRecoveryJournal:
     def block_message(self) -> str | None:
         if self._blocked_reason is not None:
             return (
-                "SIMULATED closes are blocked because the recovery journal is "
+                "Trade writes are blocked because the recovery journal is "
                 f"{self._blocked_reason}. STATUS remains available. No previous approval will be replayed; "
                 "operator reconciliation is required."
             )
@@ -72,7 +72,7 @@ class CloseRecoveryJournal:
                     )
         if unresolved:
             return (
-                "SIMULATED closes are blocked pending recovery for " + ", ".join(unresolved)
+                "Trade writes are blocked pending recovery for " + ", ".join(unresolved)
                 + ". STATUS remains available. No retry was sent; operator reconciliation is required."
             )
         incomplete = [
@@ -82,7 +82,7 @@ class CloseRecoveryJournal:
         ]
         if incomplete:
             return (
-                "SIMULATED closes are blocked because an earlier command did not reach a durable terminal state: "
+                "Trade writes are blocked because an earlier command did not reach a durable terminal state: "
                 + ", ".join(incomplete)
                 + ". STATUS remains available. No previous approval will be replayed; restart/recovery is required."
             )
@@ -122,14 +122,17 @@ class CloseRecoveryJournal:
                 "planned_volume": _decimal_or_none(plan.planned_volume),
                 "requested_percentage": str(plan.requested_percentage),
                 "state": (
-                    "SKIPPED" if action in {"be_now", "basket_be", "set_sl"} or plan.skip_reason is not None else "PREPARED"
+                    "SKIPPED" if action in {"be_now", "basket_be", "set_sl", "set_tp"} or plan.skip_reason is not None else "PREPARED"
                 ),
-                "evidence": "stop-only action; no close leg" if action in {"be_now", "basket_be", "set_sl"} else plan.skip_reason,
+                "evidence": "protective-level-only action; no close leg" if action in {"be_now", "basket_be", "set_sl", "set_tp"} else plan.skip_reason,
                 "verified_closed_volume": None,
-                "be_state": "PREPARED" if action in {"be_now", "basket_be", "set_sl", "close_30_be", "close_half_be", "close_third_be"}
+                "be_state": "PREPARED" if action in {"be_now", "basket_be", "set_sl", "set_tp", "close_30_be", "close_half_be", "close_third_be"}
                 and plan.skip_reason is None else "NOT_APPLICABLE",
                 "planned_stop_loss": _decimal_or_none((be_targets or {}).get(plan.ticket)),
                 "verified_stop_loss": None,
+                "planned_protection_kind": None,
+                "planned_protection_value": None,
+                "verified_protection_value": None,
                 "be_evidence": None,
             }
         self._data["commands"][action_id] = {
@@ -182,14 +185,24 @@ class CloseRecoveryJournal:
     def begin_be_dispatch(self, action_id: str, ticket: int, target: Decimal) -> None:
         """Persist stop intent immediately before the mock SL handoff."""
 
+        self.begin_protection_dispatch(action_id, ticket, kind="SL", target=target)
+
+    def begin_protection_dispatch(
+        self, action_id: str, ticket: int, *, kind: str, target: Decimal,
+    ) -> None:
+        """Persist SL or TP intent immediately before the adapter dispatch."""
+
         self._ensure_writable(current_action_id=action_id)
         command = self._command(action_id)
         record = self._ticket(command, ticket)
-        if record.get("be_state") != "PREPARED" or not target.is_finite() or target <= 0:
-            raise CloseCommandReplay("BE leg is not in a dispatchable prepared state")
-        record["planned_stop_loss"] = str(target)
+        if kind not in {"SL", "TP"} or record.get("be_state") != "PREPARED" or not target.is_finite() or target <= 0:
+            raise CloseCommandReplay("protective-level leg is not in a dispatchable prepared state")
+        record["planned_protection_kind"] = kind
+        record["planned_protection_value"] = str(target)
+        if kind == "SL":
+            record["planned_stop_loss"] = str(target)
         record["be_state"] = "BE_DISPATCHING"
-        record["be_evidence"] = "stop dispatch intent durably recorded; outcome not yet recorded"
+        record["be_evidence"] = f"{kind} dispatch intent durably recorded; outcome not yet recorded"
         command["state"] = "ACTIVE"
         self._persist()
 
@@ -201,6 +214,7 @@ class CloseRecoveryJournal:
         state: str,
         evidence: str,
         verified_stop_loss: Decimal | None = None,
+        verified_take_profit: Decimal | None = None,
     ) -> None:
         if state not in {"VERIFIED", "REJECTED", "NOT_PROCESSED", "UNRESOLVED"}:
             raise ValueError("invalid BE recovery state")
@@ -211,6 +225,11 @@ class CloseRecoveryJournal:
         record["be_state"] = state
         record["be_evidence"] = evidence
         record["verified_stop_loss"] = _decimal_or_none(verified_stop_loss)
+        verified_protection = (
+            verified_take_profit if record.get("planned_protection_kind") == "TP"
+            else verified_stop_loss
+        )
+        record["verified_protection_value"] = _decimal_or_none(verified_protection)
         self._persist()
 
     def finish(self, action_id: str, *, state: str = "COMPLETED") -> None:
@@ -258,7 +277,7 @@ class CloseRecoveryJournal:
                     raise ValueError("missing command fields")
                 if command["action"] not in {
                     "close_third", "close_half", "close_all", "be_now", "basket_be", "set_sl", "close_30_be", "close_half_be",
-                    "close_third_be",
+                    "close_third_be", "set_tp",
                 }:
                     raise ValueError("invalid command action")
                 if not all(isinstance(command[field], str) and command[field] for field in (
@@ -290,17 +309,25 @@ class CloseRecoveryJournal:
                     ticket.setdefault("be_state", "NOT_APPLICABLE")
                     ticket.setdefault("planned_stop_loss", None)
                     ticket.setdefault("verified_stop_loss", None)
+                    ticket.setdefault("planned_protection_kind", "SL" if ticket.get("planned_stop_loss") else None)
+                    ticket.setdefault("planned_protection_value", ticket.get("planned_stop_loss"))
+                    ticket.setdefault("verified_protection_value", ticket.get("verified_stop_loss"))
                     ticket.setdefault("be_evidence", None)
                     if ticket["be_state"] not in FINAL_BE_STATES | {"PREPARED", "BE_DISPATCHING"}:
                         raise ValueError("invalid BE ticket state")
                     if not isinstance(ticket["be_evidence"], (str, type(None))):
                         raise ValueError("invalid BE evidence")
-                    for be_field in ("planned_stop_loss", "verified_stop_loss"):
+                    for be_field in (
+                        "planned_stop_loss", "verified_stop_loss", "planned_protection_value",
+                        "verified_protection_value",
+                    ):
                         be_value = ticket[be_field]
                         if be_value is not None and (
                             not isinstance(be_value, str) or not Decimal(be_value).is_finite()
                         ):
                             raise ValueError("invalid BE stop price")
+                    if ticket["planned_protection_kind"] not in {None, "SL", "TP"}:
+                        raise ValueError("invalid protective-level kind")
                     if ticket["direction"] not in {"BUY", "SELL"} or ticket["origin"] not in {
                         "manual", "ea", "ambiguous"
                     }:
@@ -367,7 +394,8 @@ class CloseRecoveryJournal:
                     record["evidence"] = "process restarted after dispatch intent; no action-correlated result recorded"
                 for record in be_dispatching:
                     record["be_state"] = "UNRESOLVED"
-                    record["be_evidence"] = "process restarted after stop dispatch intent; outcome not recorded"
+                    kind = record.get("planned_protection_kind") or "protective-level"
+                    record["be_evidence"] = f"process restarted after {kind} dispatch intent; outcome not recorded"
                 for record in prepared:
                     record["state"] = "NOT_PROCESSED"
                     record["evidence"] = "not dispatched before process restart"

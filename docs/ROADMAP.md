@@ -102,5 +102,15 @@ Each substantial implementation follows implement → automated tests → indepe
 - Remaining-volume cost provenance completeness and correct explicit post-close fixture snapshots → Phase 4B mock acceptance maintenance; fixture behavior is verified but broker allocation is not.
 - Phase 4C evidence: Phase 2 Windows read-only demo acceptance first; then existing-history cost attribution, exit tariff, account currency/conversion, exact quote/timestamp and symbol specification observations → Phase 4C checklist; pending Windows host and broker fixtures.
 - Owner approval for `history_deals_get` / `order_calc_profit`, production quote-age/timestamp policy, any new quote/spec read not already exposed, conversion, stop/freeze server boundary, and any SL mutation → Phase 4C or later reviewed implementation; real BE remains blocked until broker evidence and separately approved UAT mutation gates.
+
+## MT5 write executor foundation — partial; command integration blocked
+
+Added `MT5TradeExecutor` with ticket-bound reducing closes, SL-only and TP-only SLTP request construction, fresh identity/position/quote/specification checks, `order_check`, order-ticket-correlated close-deal verification, fresh position verification, durable per-ticket dispatch/outcome recording, and hedging-only enforcement. Fake-binding tests cover request shape, partial/full reduction, preserved protection, preflight rejection, uncertain/nonterminal outcomes and prod-off default. No actual MT5 Telegram handler uses this executor. Local `/tp` batch confirmation now applies TP values only to the in-memory fixture and journal; its single-ticket ladder remains plan-only. UAT and production command writes remain unavailable. No Windows or broker write test has been run.
+
+### Next implementation gate: integrate close, BE NOW, SL and TP command paths
+
+Prerequisites: complete Phase 2 Windows demo read-only acceptance; provide exact demo symbol/specification and quote timestamp evidence; review the real write journal contract on Windows; resolve position-origin eligibility; validate broker filling mode and stop/freeze semantics. Integrate command handlers so they use broker volume rules and the same one-time confirmation, fixed ticket manifest, journal and result reporting. Keep basket/compound cost-adjusted BE unavailable until remaining-volume cost attribution is approved and demonstrated. Run each action in separately authorized demo UAT, one at a time, with an existing owner-selected position and reconcile order/deal evidence and post-state. Do not set production opt-in until all action-specific UAT outcomes and independent reviews pass.
+
+Production gate: `TRADE_MANAGER_PROD_WRITES_ENABLED` defaults false. Enabling it is not authorized by this code task and has no effect while command integration is absent. Require separately reviewed owner approval after the UAT matrix passes. Netting/exchange remain disabled.
 - Service manager, deployment pull agent, artifact integrity, logs/alerts → Phase 5.
 

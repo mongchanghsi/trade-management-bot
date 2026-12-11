@@ -1,5 +1,9 @@
 # Architecture
 
+## Current real-write status
+
+The Windows MT5 read provider remains isolated from the new `MT5TradeExecutor`. The executor exposes only ticket-specific close, SL and TP methods and is tested with an injected fake binding. It is not constructed or passed by `main.py`; current Telegram handlers continue to require the local simulator. Do not infer UAT/prod write support from the presence of this adapter class. Production's opt-in defaults off and does not make a command path reachable.
+
 ## System context
 
 The single Windows process communicates with Telegram Bot API and one specifically configured MT5 terminal/account. MT5 is authoritative for positions. No trading-state database is maintained. A protected local write-ahead action journal stores action IDs and intent/outcome for audit and duplicate suppression; it never mirrors current positions.

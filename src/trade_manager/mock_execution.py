@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 
@@ -46,6 +47,13 @@ class StopFixtureOutcome:
 class SimulatedStopReceipt:
     kind: StopOutcomeKind
     applied_stop: Decimal | None
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class SimulatedTPReceipt:
+    kind: StopOutcomeKind
+    applied_target: Decimal | None
     detail: str
 
 
@@ -119,6 +127,11 @@ class SimulatedPositionBook:
             origin=position.origin,
         )
 
+    def apply_take_profit(self, ticket: int, take_profit: Decimal) -> None:
+        """Apply a synthetic TP-only update while preserving the SL."""
+        position = self._positions[ticket]
+        self._positions[ticket] = replace(position, take_profit=take_profit)
+
 
 class MockCloseSimulator:
     """Narrow synthetic close surface; has no MT5 or Telegram dependency."""
@@ -147,6 +160,7 @@ class MockCloseSimulator:
         self._grid_origin = grid_origin
         self.calls: list[int] = []
         self.stop_calls: list[tuple[int, Decimal]] = []
+        self.tp_calls: list[tuple[int, Decimal]] = []
 
     def execute_close(self, plan: TicketPlan) -> SimulatedReceipt:
         """Apply a fixed approved plan to one manual-origin fixture ticket."""
@@ -236,6 +250,40 @@ class MockCloseSimulator:
         if outcome.kind == "uncertain_after_change":
             return SimulatedStopReceipt(outcome.kind, None, "synthetic response lost after stop change")
         return SimulatedStopReceipt("success", target, "synthetic stop applied")
+
+    def execute_take_profit(
+        self, ticket: int, target: Decimal, expected_position: PositionSnapshot,
+    ) -> SimulatedTPReceipt:
+        """Apply one approved TP to one existing manual-origin fixture ticket."""
+        self.tp_calls.append((ticket, target))
+        position = self._book.get_ticket(ticket)
+        if position is None or position.origin != "manual" or not target.is_finite() or target <= 0:
+            return SimulatedTPReceipt("rejected", None, "fixture position or target is invalid")
+        if (
+            position.ticket != expected_position.ticket
+            or position.position_id != expected_position.position_id
+            or position.symbol != expected_position.symbol
+            or position.direction != expected_position.direction
+            or position.volume != expected_position.volume
+            or position.entry_price != expected_position.entry_price
+            or position.stop_loss != expected_position.stop_loss
+            or position.take_profit != expected_position.take_profit
+            or position.origin != expected_position.origin
+        ):
+            return SimulatedTPReceipt("rejected", None, "fixture changed after TP validation")
+        if (position.direction == "BUY" and target <= position.current_price) or (
+            position.direction == "SELL" and target >= position.current_price
+        ):
+            return SimulatedTPReceipt("rejected", None, "TP is not favorable to the fixture quote")
+        outcome = self._stop_outcomes.get(ticket, StopFixtureOutcome())
+        if outcome.kind == "rejected":
+            return SimulatedTPReceipt("rejected", None, "fixture TP rejection")
+        if outcome.kind == "uncertain_before_change":
+            return SimulatedTPReceipt(outcome.kind, None, "synthetic TP response lost before state change")
+        self._book.apply_take_profit(ticket, target)
+        if outcome.kind == "uncertain_after_change":
+            return SimulatedTPReceipt(outcome.kind, None, "synthetic TP response lost after state change")
+        return SimulatedTPReceipt("success", target, "synthetic TP applied")
 
     def _on_volume_grid(self, volume: Decimal) -> bool:
         if not volume.is_finite() or self._volume_step <= 0:

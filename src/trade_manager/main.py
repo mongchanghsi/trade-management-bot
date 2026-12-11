@@ -61,7 +61,13 @@ def build_application(
         ),
     )
     register_close_preview_handlers(application, close_handler)
-    register_tp_ladder_handlers(application, TPLadderHandler(config, provider, rules=close_handler.rules))
+    register_tp_ladder_handlers(
+        application,
+        TPLadderHandler(
+            config, provider, rules=close_handler.rules,
+            simulator=simulator, recovery_journal=recovery_journal,
+        ),
+    )
     register_analysis_handlers(
         application,
         MockAnalysisHandler(config, provider, breakeven_provider, profit_calculator),

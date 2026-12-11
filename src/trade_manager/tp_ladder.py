@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import secrets
 import tempfile
@@ -15,9 +16,11 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .auth import authorized_private
-from .close_preview import VolumeRules
+from .close_preview import TicketPlan, VolumeRules
+from .close_recovery import CloseCommandReplay, CloseJournalError, CloseRecoveryJournal
 from .config import AppConfig
 from .models import PositionProvider, PositionSnapshot
+from .mock_execution import MockCloseSimulator
 
 DEFAULT_SPLIT = (50, 30, 20)
 HANDLER_KEY = "tp_ladder_handler"
@@ -162,10 +165,17 @@ class BatchTPPreview:
 class TPLadderHandler:
     """Settings and confirmation-only simulated ladder planner."""
 
-    def __init__(self, config: AppConfig, provider: PositionProvider, *, rules: VolumeRules | None = None, clock=time.monotonic) -> None:
+    def __init__(
+        self, config: AppConfig, provider: PositionProvider, *, rules: VolumeRules | None = None,
+        simulator: MockCloseSimulator | None = None,
+        recovery_journal: CloseRecoveryJournal | None = None,
+        clock=time.monotonic,
+    ) -> None:
         self.config = config
         self.provider = provider
         self.clock = clock
+        self.simulator = simulator
+        self.recovery_journal = recovery_journal
         self.rules = rules or VolumeRules(config.symbol, Decimal("0.01"), Decimal("100"), Decimal("0.01"))
         if self.rules.symbol != config.symbol:
             raise ValueError("TP ladder volume rules must match the configured symbol")
@@ -611,12 +621,117 @@ class TPLadderHandler:
                 "Batch TP confirmation rejected: a previewed ticket, volume, current TP, or quote changed. Send /tp for a fresh preview."
             )
             return
+        if len({p.direction for p in positions if p.direction in {"BUY", "SELL"}}) > 1:
+            await query.message.reply_text("Action could not be performed: both BUY and SELL positions are open.")
+            return
+        if self.simulator is not None and self.recovery_journal is not None:
+            await query.message.reply_text(self._execute_mock_tp_batch(preview, positions))
+            return
         self.confirmed_batch_plans.append(preview)
         await query.message.reply_text(
             f"SIMULATED batch TP plan confirmed for {preview.side} {preview.total_volume} lots across "
             f"{len(preview.assignments)} tickets. The assignments are fixed. No TP was changed, "
             "no prices were monitored, no positions were closed, and no MT5 write occurred."
         )
+
+    def _execute_mock_tp_batch(
+        self, preview: BatchTPPreview, positions: tuple[PositionSnapshot, ...],
+    ) -> str:
+        assert self.simulator is not None and self.recovery_journal is not None
+        if self.recovery_journal.block_message:
+            return self.recovery_journal.block_message
+        action_id = hashlib.sha256(preview.token.encode("utf-8")).hexdigest()
+        by_ticket = {p.ticket: p for p in positions if p.symbol == preview.symbol}
+        plans = tuple(
+            TicketPlan(
+                ticket=item.ticket, position_id=item.position_id, symbol=item.symbol,
+                direction=item.direction, volume=item.volume,
+                origin=by_ticket[item.ticket].origin, requested_volume=None,
+                requested_percentage=Decimal("0"), planned_volume=None,
+                planned_percentage=None, remaining_volume=item.volume, skip_reason=None,
+            )
+            for item in preview.assignments
+        )
+        try:
+            self.recovery_journal.prepare(
+                action_id=action_id, confirmation_digest=action_id,
+                user_id=preview.user_id, chat_id=preview.chat_id,
+                environment=preview.environment, action="set_tp", symbol=preview.symbol,
+                tickets=plans,
+            )
+        except (CloseCommandReplay, CloseJournalError):
+            return "SIMULATED TP update blocked: recovery intent could not be recorded. No TP changed."
+
+        rows: list[str] = []
+        unresolved = False
+        for index, assignment in enumerate(preview.assignments):
+            current = by_ticket[assignment.ticket]
+            try:
+                self.recovery_journal.begin_protection_dispatch(
+                    action_id, assignment.ticket, kind="TP", target=assignment.target,
+                )
+            except CloseJournalError:
+                rows.append(f"Ticket {assignment.ticket}: not dispatched; TP intent could not be recorded.")
+                unresolved = True
+                break
+            try:
+                receipt = self.simulator.execute_take_profit(assignment.ticket, assignment.target, current)
+                fresh = self._fresh_positions()
+                matches = [p for p in fresh if p.symbol == preview.symbol and p.ticket == assignment.ticket]
+                observed = matches[0] if len(matches) == 1 else None
+            except Exception:
+                receipt, observed = None, None
+            identity_matches = bool(
+                observed is not None
+                and observed.position_id == current.position_id
+                and observed.symbol == current.symbol
+                and observed.direction == current.direction
+                and observed.volume == current.volume
+                and observed.stop_loss == current.stop_loss
+            )
+            if receipt is not None and receipt.kind == "success" and identity_matches and observed is not None and observed.take_profit == assignment.target:
+                state, evidence = "VERIFIED", "fresh simulated state confirms assigned TP and preserves SL and volume"
+                rows.append(
+                    f"Ticket {assignment.ticket}: TP verified {_display_level(current.take_profit)} → "
+                    f"{_fmt(assignment.target)} ({_fmt(assignment.volume)} lots)."
+                )
+            elif receipt is not None and receipt.kind == "rejected" and identity_matches and observed is not None and (
+                observed.take_profit == current.take_profit
+            ):
+                state, evidence = "REJECTED", receipt.detail + "; fresh fixture confirms TP unchanged"
+                rows.append(f"Ticket {assignment.ticket}: TP rejected; current TP verified unchanged.")
+            else:
+                state, evidence = "UNRESOLVED", "simulated TP result or fresh verification is uncertain"
+                rows.append(f"Ticket {assignment.ticket}: TP uncertain; batch halted. Do not retry before reconciliation.")
+                unresolved = True
+            try:
+                self.recovery_journal.record_be(
+                    action_id, assignment.ticket, state=state, evidence=evidence,
+                    verified_stop_loss=observed.stop_loss if observed is not None and state == "VERIFIED" else None,
+                    verified_take_profit=observed.take_profit if observed is not None and state == "VERIFIED" else None,
+                )
+            except CloseJournalError:
+                rows.append(f"Ticket {assignment.ticket}: recovery result could not be recorded; reconciliation required.")
+                unresolved = True
+            if unresolved:
+                for later in preview.assignments[index + 1:]:
+                    rows.append(f"Ticket {later.ticket}: not processed after an uncertain TP outcome.")
+                    try:
+                        self.recovery_journal.record_be(
+                            action_id, later.ticket, state="NOT_PROCESSED",
+                            evidence="batch halted before TP dispatch",
+                        )
+                    except CloseJournalError:
+                        pass
+                break
+        try:
+            self.recovery_journal.finish(action_id, state="UNRESOLVED" if unresolved else "COMPLETED")
+        except CloseJournalError:
+            unresolved = True
+            rows.append("Batch journal completion failed; do not retry until reconciled.")
+        if not unresolved:
+            self.confirmed_batch_plans.append(preview)
+        return "SIMULATED batch TP results. No real trade or MT5 write occurred.\n" + "\n".join(rows)
 
     async def _cancel_batch(self, update: Update, data: str) -> None:
         query, user, chat = update.callback_query, update.effective_user, update.effective_chat

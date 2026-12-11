@@ -1,5 +1,22 @@
 # Technical Specification
 
+## Current MT5 write boundary (2026-12)
+
+`src/trade_manager/mt5_execution.py` adds a separate `MT5TradeExecutor` with only ticket-scoped close, SL, and TP methods. It builds fixed `TRADE_ACTION_DEAL`/`TRADE_ACTION_SLTP` requests, requires a verified hedging account and write-ahead journal, validates fresh quote/specification data, checks the request, records dispatch intent, and verifies close volume through `history_deals_get(ticket=result.order)` plus fresh position state. SLTP sends the fresh unchanged counterpart (TP for SL updates, SL for TP updates) and verifies both values.
+
+The executor is not yet injected into `build_application` or the close command handler. No UAT/prod Telegram write command is therefore enabled. Local `/tp` batch confirmation now uses the simulator and write-ahead journal to apply TP values to in-memory fixture positions; its single-ticket ladder remains plan-only. `TRADE_MANAGER_PROD_WRITES_ENABLED` defaults false; it does not turn on command execution by itself. The executor's fake-binding tests are not Windows or broker acceptance. Netting/exchange accounts are rejected. Cost-adjusted `BASKET BE`, `30% + BE`, and `50% + BE` cannot run against MT5 because cost attribution is unavailable; those handlers currently remain mock-only.
+
+MetaQuotes references reviewed for this executor:
+
+- [`order_send`](https://www.mql5.com/en/docs/python_metatrader5/mt5ordersend_py) accepts one `MqlTradeRequest` and returns an execution-result structure; a returned result is not itself proof that a requested position state is verified.
+- [`MqlTradeRequest`](https://www.mql5.com/en/docs/constants/structures/mqltraderequest) defines `position`, `action`, `symbol`, `volume`, `type`, `sl`, and `tp`; SLTP requires both protection fields and a position ticket.
+- [`symbol_info`](https://www.mql5.com/en/docs/python_metatrader5/mt5symbolinfo_py) and [`symbol_info_tick`](https://www.mql5.com/en/docs/python_metatrader5/mt5symbolinfotick_py) expose contract properties and quote timestamp fields used for preflight.
+- [`history_deals_get`](https://www.mql5.com/en/docs/python_metatrader5/mt5historydealsget_py) can filter by order ticket (`DEAL_ORDER`) or position (`DEAL_POSITION_ID`). The executor uses the returned order ticket only to correlate close execution; it does not claim complete history or infer costs.
+- [`order_check`](https://www.mql5.com/en/docs/python_metatrader5/mt5ordercheck_py) uses `order_check(request)`; MetaQuotes states a successful check does not guarantee execution. This executor proceeds only on `MqlTradeCheckResult.retcode == 0`.
+- [`trade return codes`](https://www.mql5.com/en/docs/constants/errorswarnings/enum_trade_return_codes) distinguish full and partial completion. Any uncertain or mismatched result is never retried automatically.
+
+The remaining live constraints are broker-specific: quote time authority, execution/filling policy, server-side stop/freeze acceptance, history synchronization, Windows journal durability, and UAT evidence for every operation. The current handler integration gap blocks all real command execution regardless of configuration.
+
 ## Package and platform decisions
 
 Python 3.13, `python-telegram-bot` async API, `pytest`, and optional MetaTrader5 Python package on the Windows execution host. The project pins `MetaTrader5==5.0.6231` in the Windows-only `mt5-demo` optional extra. PyPI publishes a `cp313-win_amd64` wheel for that version; this verifies wheel-tag availability, not compatibility with the broker terminal build. PyPI reports no release provenance for this package version. UAT must verify the package version, terminal version/build, Windows x64 build and broker terminal together before acceptance. macOS uses protocol-compatible mocks and does not install/import the optional package.
@@ -71,7 +88,7 @@ Position-origin policy: STATUS does not filter manual versus EA origin. The prop
 
 ## Breakeven design
 
-The normative broker gates are in [Phase 4A Breakeven Specification](PHASE_4A_BREAKEVEN_SPEC.md). Standalone `/be_now` targets exact entry per ticket without costs; `/basket_be` calculates one shared remaining-position target from total estimated P/L plus mock costs; compound `/close_30_be` and `/close_half_be` keep the approved cost-adjusted per-ticket calculation. `/close_30_be` maps to exact `Decimal("0.30")` before rounding; `/close_half_be` maps to `Decimal("0.5")`; standalone `/close_third` remains one-third. `/close_third_be` is redirect-only. All stop mutations and close simulation remain mock-only. No MT5 write is implemented.
+The normative broker gates are in [Phase 4A Breakeven Specification](PHASE_4A_BREAKEVEN_SPEC.md). Standalone `/be_now` targets exact entry per ticket without costs; `/basket_be` calculates one shared remaining-position target from total estimated P/L plus mock costs; compound `/close_30_be` and `/close_half_be` keep the approved cost-adjusted per-ticket calculation. `/close_30_be` maps to exact `Decimal("0.30")` before rounding; `/close_half_be` maps to `Decimal("0.5")`; standalone `/close_third` remains one-third. `/close_third_be` is redirect-only. All close and stop handler flows remain mock-only. MT5 executor primitives exist, but no MT5 write command is enabled or connected to Telegram handlers.
 
 The calculator targets remaining open volume only and excludes realized earlier P/L. It accepts one authoritative remaining-volume snapshot of signed entry commission, fees, and swap, plus explicit fictional per-lot exit tariffs; it does no residual allocation. Required inputs use `KNOWN_ZERO`, `KNOWN_NONZERO`, or `UNAVAILABLE`, and unknown inputs block. It searches a bounded range for the first nonnegative favorable tick, rounds long up and short down to the fixture price grid, and recomputes estimated net. Long placement uses Bid; short uses Ask; stop distance uses point while tradable grid uses tick size. An equally/more protective SL is a no-op; no-SL is ineligible; SL cannot be loosened and TP must be preserved. Fixture stop equality accepts distance at minimum; fixture freeze equality rejects at boundary. These boundary choices are local test conventions, not broker claims.
 

@@ -239,6 +239,7 @@ class WindowsMT5PositionProvider:
             floating_pl=_optional_decimal(getattr(raw, "profit", None)),
             commission=None,
             swap=_optional_decimal(getattr(raw, "swap", None)),
+            position_id=_optional_positive_int(getattr(raw, "identifier", None)),
         )
 
 
@@ -271,3 +272,13 @@ def _optional_decimal(value: object | None) -> Decimal | None:
 def _optional_price(value: object | None) -> Decimal | None:
     result = _optional_decimal(value)
     return None if result == Decimal("0") else result
+
+
+def _optional_positive_int(value: object | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        result = _strict_int(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result > 0 else None

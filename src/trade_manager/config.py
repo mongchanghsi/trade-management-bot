@@ -33,6 +33,7 @@ class AppConfig:
     mt5_expected_package_version: str = "5.0.6231"
     mt5_portable: bool = False
     mt5_init_timeout_ms: int = 60_000
+    prod_writes_enabled: bool = False
     confirmation_ttl_seconds: int = 60
     mock_scenario: MockScenario = "multiple"
 
@@ -87,6 +88,12 @@ class AppConfig:
         )
         log_path = Path(os.environ.get("TRADE_MANAGER_LOG_PATH", f".logs/{environment}.log"))
         provider_mode: ProviderMode = "mock" if environment == "local" else "mt5-demo"
+        raw_prod_writes = os.environ.get("TRADE_MANAGER_PROD_WRITES_ENABLED", "false").strip().lower()
+        if raw_prod_writes not in {"true", "false"}:
+            raise ValueError("TRADE_MANAGER_PROD_WRITES_ENABLED must be 'true' or 'false'")
+        prod_writes_enabled = raw_prod_writes == "true"
+        if prod_writes_enabled and environment != "prod":
+            raise ValueError("TRADE_MANAGER_PROD_WRITES_ENABLED=true is valid only in prod")
         legacy_provider = os.environ.get("TRADE_MANAGER_PROVIDER", "").strip().lower()
         if legacy_provider:
             expected_legacy_provider = provider_mode
@@ -173,6 +180,7 @@ class AppConfig:
             user_settings_path=user_settings_path,
             log_path=log_path,
             provider_mode=provider_mode,  # type: ignore[arg-type]
+            prod_writes_enabled=prod_writes_enabled,
             mock_scenario=raw_mock_scenario,  # type: ignore[arg-type]
             **mt5_values,
         )

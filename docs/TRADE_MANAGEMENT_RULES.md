@@ -1,5 +1,11 @@
 # Trade Management Rules
 
+## Current environment execution status
+
+Local close/SL/BE commands use the simulator. Local `/tp` batch confirmation applies TP values to in-memory fixture positions and the local recovery journal; the separate single-ticket ladder remains plan-only. The MT5 executor has narrow fake-tested primitives for reducing one confirmed ticket and changing that ticket's SL or TP, but it is not connected to Telegram command/confirmation handlers. No UAT or production command can currently dispatch a real write. Cost-adjusted basket and compound BE additionally remain blocked because actual remaining-volume commission/fee/swap inputs and broker calculation policy are unavailable. See [ADR-016](DECISIONS.md#adr-016-mt5-write-port-and-production-opt-in) and the implementation gates in the roadmap.
+
+The executor only accepts `retail_hedging` accounts. UAT/production netting and exchange modes are blocked. Production config `TRADE_MANAGER_PROD_WRITES_ENABLED` defaults false; setting it true alone does not enable handler dispatch. Broker quote age, filling mode, stop/freeze behavior, history correlation, Windows journal durability and every operation's demo result require UAT evidence before promotion.
+
 These rules govern the seven operations. STATUS requires authorization and an immediate fresh read but no confirmation; every close or breakeven mutation requires explicit confirmation. Every position read/action uses fresh MT5 data and the exact configured broker symbol; suffix/prefix aliases are not silently accepted. For the mock STATUS slice, use a fictional symbol fixture such as `MOCK_GOLD`; never substitute it for the Windows broker symbol.
 
 ## Common preconditions and controls

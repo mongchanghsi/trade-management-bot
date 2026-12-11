@@ -2,9 +2,11 @@
 
 ## Explicit operation boundary
 
-Allowed baseline: account/terminal reads; position, symbol specification and quote reads; modification of SL on an existing validated position; partial/full closure of an existing validated position. `history_deals_get` and `order_calc_profit` are proposed additional read-only capabilities for Phase 4 cost modeling, but require explicit owner approval because they extend the narrow baseline read set.
+Allowed capability boundary: account/terminal reads; position, symbol specification and quote reads; ticket-targeted partial/full closure of an existing validated position; and SL/TP modification on an existing validated position. Close requests may only reduce the fresh ticket volume and use the opposite deal type. SLTP requests carry the fresh value of the unchanged protection field. `history_deals_get(ticket=order)` is used only to correlate close execution; it does not establish remaining-volume costs. `order_calc_profit` remains unapproved and unused.
 
-Prohibited: opening market positions, creating/modifying/canceling pending orders, changing TP, close-by, trading signals, strategy execution, and any generic arbitrary trade request. The raw MetaTrader5 module must be encapsulated; public application port consists only of enumerated approved methods. Because MetaQuotes' `order_send` accepts generic trade requests, fixed internal request constructors and negative tests must prove disallowed action types cannot be emitted.
+Prohibited: opening, increasing or reversing a position; creating/modifying/canceling pending orders; close-by; trading signals; strategy execution; and generic arbitrary trade requests. The raw MetaTrader5 module is encapsulated by `MT5TradeExecutor` with only ticket close and SL/TP methods. Because MetaQuotes' `order_send` accepts generic requests, request constructors are fixed and negative tests must prove disallowed action types cannot be emitted.
+
+The executor is not yet wired into Telegram command dispatch. Existing action handlers remain local-simulator-only; this revision therefore does not enable UAT or production command writes. The executor requires a durable journal, verifies identity, requires a hedging account, validates symbol constraints, correlates close deals, and records per-ticket outcome state. Offline fake-binding tests do not prove Windows durability or broker execution.
 
 Phase 3A adds only a mock close planner and one-time confirmation validator. It requires `provider.is_simulated` before any provider read; a non-simulated provider is rejected. The new handler has no close/modify/order interface and confirmation only re-reads and compares the fixed synthetic manifest. “Confirm” means simulated validation and the response states no position was closed. Manual-only eligibility remains pending owner approval; mock candidates do not grant execution permission. Duplicate ticket identities are rejected before issuing an approval.
 
@@ -24,9 +26,9 @@ At startup and before and after every STATUS read, verify terminal connection, t
 
 Consume mutation confirmations atomically on the first valid Confirm callback, before dispatch. Cancel, expiry, user/chat/environment mismatch and process restart invalidate pending mutation confirmations. A stale STATUS callback is rejected harmlessly and never triggers a read. Persist Telegram update/callback IDs or an equivalent monotonic acknowledged-update cursor so replayed commands/callbacks are rejected across restarts. This small command-transport cursor is distinct from the mutation recovery journal. STATUS has no dependency on the durable mutation journal.
 
-## Netting race gate
+## Account mode and mutation race gate
 
-In netting mode, a close is represented by a deal in the opposite direction. The final read and server execution are not atomic; a concurrent manual close/reduction could make the requested close exceed current exposure and risk reversing exposure. Therefore the POC must disable all mutations on netting accounts until the precise close request behavior is broker-tested and a no-reversal control is demonstrated. For any enabled mode, require exclusive account activity during execution, re-read immediately before request, and abort if ticket, direction, volume, SL, TP, or identity changed. Hedging ticket-target semantics also require demo proof.
+The new MT5 executor rejects netting and exchange accounts and accepts only configured hedging mode. An opposite-side deal on netting can reverse exposure after concurrent reductions. Every operation must use an exclusive account, re-read immediately before request, and abort if ticket, direction, volume, SL, TP, or identity changed. Hedging ticket-target semantics still require demo proof.
 
 ## Environment and secrets
 
@@ -46,7 +48,7 @@ Assert prohibited methods do not exist on application-facing port; request build
 
 ## Phase 4A breakeven safety contract
 
-The mock-only calculator and simulated stop/compound paths are implemented under ADR-013 and covered by the offline suite. They use remaining-position net estimates and exclude realized P/L from prior partial closes. Unavailable commission, fees, swap, or required inputs are not zero; the calculator fails closed. Fixture costs are a single authoritative remaining-volume snapshot and are not allocated again. The MT5 adapter remains read-only and real BE remains disabled. `history_deals_get` and `order_calc_profit` are not currently allowed in the read-only adapter and must not be added without owner approval. Fixture quote thresholds, stop distances, and freeze rules do not establish broker behavior.
+The mock-only calculator and simulated stop/compound paths are implemented under ADR-013 and covered by the offline suite. They use remaining-position net estimates and exclude realized P/L from prior partial closes. Unavailable commission, fees, swap, or required inputs are not zero; the calculator fails closed. Fixture costs are a single authoritative remaining-volume snapshot and are not allocated again. Cost-adjusted BE remains unavailable in MT5 flows because the configured live broker cost inputs are missing. `history_deals_get` close correlation does not prove cost allocation; `order_calc_profit` remains unapproved. Fixture quote thresholds, stop distances, and freeze rules do not establish broker behavior.
 
 Mock tests assert side mapping, threshold selection, tick direction (long upward, short downward), and net after rounding. Existing equal/more-protective SL is a no-op; SL can only move protectively, TP must remain unchanged, and no-SL positions are ineligible. Missing/future/stale quote timestamps, invalid Bid/Ask, missing cost inputs, invalid stop distance, or a fixture freeze predicate failure result in no simulated stop change. Fixture equality conventions are test policies only.
 

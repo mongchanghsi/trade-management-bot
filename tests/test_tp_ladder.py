@@ -13,6 +13,7 @@ from trade_manager.config import AppConfig
 from trade_manager.close_recovery import CloseRecoveryJournal
 from trade_manager.main import build_application, create_mock_runtime
 from trade_manager.mock_provider import MockPositionProvider, mock_fixture
+from trade_manager.mock_execution import StopFixtureOutcome
 from trade_manager.models import PositionSnapshot
 from trade_manager.tp_ladder import (
     DEFAULT_SPLIT,
@@ -267,11 +268,36 @@ async def test_tp_with_args_batches_whole_tickets_and_keeps_split_snapshot(tmp_p
     assert handler.confirmed_batch_plans[-1] == plan
     assert len(handler.confirmed_batch_plans[-1].assignments) == 2
     assert simulator.calls == []
-    assert "No TP was changed" in capture.messages[-1][0]
+    assert simulator.tp_calls == [(100101, Decimal("2330")), (100102, Decimal("2320"))]
+    assert "Ticket 100102: TP verified 2325.00 → 2320" in capture.messages[-1][0]
+    assert "Ticket 100101: TP verified 2320.00 → 2330" in capture.messages[-1][0]
+    assert simulator._book.get_ticket(100102).take_profit == Decimal("2320")
+    assert simulator._book.get_ticket(100101).take_profit == Decimal("2330")
+    await dispatch(app, command("/status", update_id=7))
+    assert "SL: 2300.00 · TP: 2330" in capture.messages[-1][0]
     await dispatch(app, callback(f"tp-ladder:confirm-batch:{token}", update_id=6))
     assert len(handler.confirmed_batch_plans) == 1
     assert "invalid, expired, or already used" in capture.answers[-1]
     assert provider.calls  # fresh reads occurred before preview and confirmation
+
+
+@pytest.mark.asyncio
+async def test_confirmed_tp_batch_applies_only_to_fixed_tickets_and_halts_on_uncertainty(tmp_path, capture):
+    cfg = config(tmp_path)
+    app, _, simulator = app_with_mock(cfg)
+    keep_simulated_side(simulator, "BUY")
+    simulator._stop_outcomes[100101] = StopFixtureOutcome("uncertain_after_change")
+    await dispatch(app, command("/tp 2320 2330 2340"))
+    _, markup = capture.messages[-1]
+    token = markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
+    await dispatch(app, callback(f"tp-ladder:confirm-batch:{token}", update_id=2))
+    output = capture.messages[-1][0]
+    assert "Ticket 100101: TP uncertain" in output
+    assert "Ticket 100102: not processed" in output
+    assert simulator.tp_calls == [(100101, Decimal("2330"))]
+    assert simulator._book.get_ticket(100101).take_profit == Decimal("2330")
+    assert simulator._book.get_ticket(100102).take_profit == Decimal("2325.00")
+    assert CloseRecoveryJournal(cfg.mock_close_journal_path).blocked
 
 
 @pytest.mark.asyncio

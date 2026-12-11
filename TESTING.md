@@ -2,14 +2,14 @@
 
 Use this checklist with the project revision you intend to run on Windows. Mark each bullet **Pass**, **Fail**, or **Blocked**. A scenario without a suitable fixture is blocked. Record the revision, Python and MT5 versions, mode, and expected versus actual result. Redact tokens, login IDs, private paths, and position details from shared evidence.
 
-The current reported offline baseline is **173 passing tests on macOS with Python 3.13.9**. The environment-derived source selector is implemented: `local` means mock, `uat` means Windows MT5 demo, and `prod` means Windows MT5 live/read-only. Run trade-action checks only with synthetic positions in **local** mode. No live account was used for the baseline.
+Current offline verification for this change is recorded in `docs/REVIEW_LOG.md`. Local Telegram write commands remain mock-only. A narrow MT5 executor has fake-binding unit tests but is not connected to Telegram command handlers, so UAT/prod writes are not available. No live account or real write was used.
 
 ## Environment selection and legacy migration
 
 - `TRADE_MANAGER_ENVIRONMENT` is required and case-insensitive: `local`, `uat`, or `prod`. Legacy `local-mock` is an alias normalized to `local`.
 - `local` selects the mock provider, requires no MT5 package or MT5 identity settings, and labels STATUS `SIMULATED`.
-- `uat` selects the Windows MT5 provider and rejects any account that is not the configured demo account.
-- `prod` selects the same Windows MT5 provider and rejects any account that is not the configured live account. Production STATUS is read-only; do not use close, SL, or TP mutation flows.
+- `uat` selects the Windows MT5 provider and rejects any account that is not the configured demo account. Real write commands remain unavailable until command integration and demo acceptance.
+- `prod` selects the Windows MT5 provider and rejects any account that is not the configured live account. `TRADE_MANAGER_PROD_WRITES_ENABLED` defaults false and only configures a future gate; it does not make write commands available in this revision.
 - `TRADE_MANAGER_PROVIDER` is optional and deprecated. Remove it from existing `.env` files. If retained temporarily, `mock` agrees only with `local`; `mt5-demo` agrees with `uat` or `prod`. A conflict stops startup and gives a migration error. The provider is derived from the environment.
 - For local, copy `.env.example`, set Telegram credentials privately, and use `TRADE_MANAGER_SYMBOL=MOCK_GOLD`. For UAT/prod, use separate private configuration, terminal/data paths, bot token, cursor, logs, and state paths. See `docs/DEPLOYMENT.md` for Windows identity collection.
 

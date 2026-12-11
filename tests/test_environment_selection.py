@@ -72,6 +72,29 @@ def test_environment_derives_mt5_provider_for_uat_and_prod(monkeypatch, environm
     assert config.environment == environment
     assert config.provider_mode == "mt5-demo"
     assert config.mt5_expected_login == 12345
+    assert config.prod_writes_enabled is False
+
+
+def test_production_write_opt_in_is_false_by_default_and_only_valid_in_prod(monkeypatch):
+    _base_environment(monkeypatch, "prod")
+    _configure_mt5_identity(monkeypatch)
+    assert AppConfig.from_environment().prod_writes_enabled is False
+    monkeypatch.setenv("TRADE_MANAGER_PROD_WRITES_ENABLED", "true")
+    assert AppConfig.from_environment().prod_writes_enabled is True
+
+    _base_environment(monkeypatch, "uat")
+    _configure_mt5_identity(monkeypatch)
+    monkeypatch.setenv("TRADE_MANAGER_PROD_WRITES_ENABLED", "true")
+    with pytest.raises(ValueError, match="valid only in prod"):
+        AppConfig.from_environment()
+
+
+def test_production_write_opt_in_rejects_unknown_value(monkeypatch):
+    _base_environment(monkeypatch, "prod")
+    _configure_mt5_identity(monkeypatch)
+    monkeypatch.setenv("TRADE_MANAGER_PROD_WRITES_ENABLED", "yes")
+    with pytest.raises(ValueError, match="must be 'true' or 'false'"):
+        AppConfig.from_environment()
 
 
 def test_uat_or_prod_selection_never_falls_back_to_mock(monkeypatch):

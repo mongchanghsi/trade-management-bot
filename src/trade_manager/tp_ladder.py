@@ -19,7 +19,7 @@ from .auth import authorized_private
 from .close_preview import TicketPlan, VolumeRules
 from .close_recovery import CloseCommandReplay, CloseJournalError, CloseRecoveryJournal
 from .config import AppConfig
-from .models import PositionProvider, PositionSnapshot
+from .models import PositionProvider, PositionProviderUnavailable, PositionSnapshot
 from .mock_execution import MockCloseSimulator
 from typing import TYPE_CHECKING
 
@@ -559,13 +559,18 @@ class TPLadderHandler:
         if self.executor is not None:
             target_indexes, _ = assign_whole_tickets(eligible, weights)
             invalid = None
-            for position, target_index in zip(eligible, target_indexes):
-                reason = self.executor.validate_take_profit_context(
-                    position.symbol, position.direction, targets[target_index],
-                )
-                if reason:
-                    invalid = (position.ticket, reason)
-                    break
+            try:
+                for position, target_index in zip(eligible, target_indexes):
+                    reason = self.executor.validate_take_profit_context(
+                        position.symbol, position.direction, targets[target_index],
+                    )
+                    if reason:
+                        invalid = (position.ticket, reason)
+                        break
+            except PositionProviderUnavailable as error:
+                self._wizards.pop((user_id, chat_id), None)
+                await message.reply_text(_tp_quote_unavailable_text(error, stage="preview"))
+                return
             if invalid is not None:
                 await message.reply_text(
                     f"Batch TP preview declined: ticket {invalid[0]} target violates broker tick, stop, or freeze constraints."
@@ -668,9 +673,12 @@ class TPLadderHandler:
                     )
                     if reason:
                         raise ValueError("broker TP constraints changed")
+        except PositionProviderUnavailable as error:
+            await query.message.reply_text(_tp_quote_unavailable_text(error, stage="confirmation"))
+            return
         except Exception:
             await query.message.reply_text(
-                "Batch TP confirmation rejected: a previewed ticket, volume, current TP, or quote changed. Send /tp for a fresh preview."
+                "Batch TP confirmation rejected: a previewed ticket, volume, current TP, or quote changed. Nothing was sent. Send /tp for a fresh preview."
             )
             return
         if len({p.direction for p in positions if p.direction in {"BUY", "SELL"}}) > 1:
@@ -1342,6 +1350,16 @@ def _validate_targets(position: PositionSnapshot, targets: tuple[Decimal, ...] |
 
 def _fmt(value: Decimal) -> str:
     return format(value, "f")
+
+
+def _tp_quote_unavailable_text(error: PositionProviderUnavailable, *, stage: str) -> str:
+    if "stale or future-dated" in str(error):
+        if stage == "preview":
+            return "TP preview unavailable: the latest MT5 quote is stale or future-dated. No changes were sent."
+        return "TP confirmation unavailable: the latest MT5 quote is stale or future-dated. Nothing was sent. Request a fresh preview."
+    if stage == "preview":
+        return "TP preview unavailable: verified MT5 quote or broker data could not be read. No changes were sent."
+    return "TP confirmation unavailable: verified MT5 quote or broker data could not be read. Nothing was sent. Request a fresh preview."
 
 
 def _fmt_pct(value: Decimal) -> str:

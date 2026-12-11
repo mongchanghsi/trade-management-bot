@@ -157,6 +157,7 @@ def sample_position(*, symbol: str = "MOCK_GOLD", ticket: int = 7,
 def summary_handler(
     positions: tuple[PositionSnapshot, ...], *, unavailable_cost: bool = False,
     missing_fixture_ticket: int | None = None,
+    account_currency: str = "USD",
 ) -> StatusHandler:
     provider = MockPositionProvider(positions)
     zero = CostInput("known_zero", Decimal("0"), "USD")
@@ -175,7 +176,7 @@ def summary_handler(
             entry_price=position.entry_price,
             stop_loss=position.stop_loss,
             take_profit=position.take_profit,
-            account_currency="USD",
+            account_currency=account_currency,
             bid=position.current_price if buy else position.current_price - Decimal("0.01"),
             ask=position.current_price + Decimal("0.01") if buy else position.current_price,
             quote_timestamp=__import__("time").monotonic(),
@@ -222,7 +223,7 @@ async def test_status_reads_immediately_once_and_filters_exact_symbol(telegram_c
     await dispatch(app, make_command_update())
     text = telegram_capture.messages[-1][0]
     assert text == (
-        "SIMULATED · ✅ 1 BUY position on MOCK_GOLD · 0.1 lots · Floating +0.00 (currency unavailable)\n"
+        "SIMULATED · ✅ 1 BUY position on MOCK_GOLD · 0.1 lots · Floating +$0.00\n"
         "Levels: SL — · TP1 2320 · TP2 — · TP3 —\n"
         "Basket breakeven: unavailable (cost or quote inputs are unavailable)"
     )
@@ -420,7 +421,7 @@ def test_unavailable_optional_values_are_not_zero():
     handler: StatusHandler = app.bot_data["status_handler"]
     text = handler._format_positions("MOCK_GOLD", provider.read_positions("MOCK_GOLD"))
     assert "Levels: SL — · TP1 2320 · TP2 — · TP3 —" in text
-    assert "Floating +0.00 (currency unavailable)" in text
+    assert "Floating +$0.00" in text
     assert "Commission:" not in text
     assert "Swap:" not in text
 
@@ -434,7 +435,7 @@ def test_compact_status_preserves_unavailable_and_zero_without_internal_fields()
     positions = provider.read_positions("MOCK_GOLD")
     text = handler._format_positions("MOCK_GOLD", positions)
     assert text == (
-        "SIMULATED · ✅ 2 BUY positions on MOCK_GOLD · 0.2 lots · Floating +0.00 (currency unavailable)\n"
+        "SIMULATED · ✅ 2 BUY positions on MOCK_GOLD · 0.2 lots · Floating +$0.00\n"
         "Levels: SL — · TP1 2320 · TP2 — · TP3 —\n"
         "Basket breakeven: unavailable (cost or quote inputs are unavailable)"
     )
@@ -500,6 +501,25 @@ def test_basket_status_empty_missing_stops_extra_targets_and_unavailable_costs()
     assert "Basket breakeven: unavailable" in unavailable
 
 
+def test_status_currency_display_uses_usd_fallback_and_preserves_supplied_currency():
+    usd_position = replace(sample_position(ticket=90), floating_pl=Decimal("-38.97"))
+    usd_text = summary_handler((usd_position,))._format_positions("MOCK_GOLD", (usd_position,))
+    assert "Floating −$38.97" in usd_text
+
+    missing_position = replace(sample_position(ticket=91), floating_pl=Decimal("0.00"))
+    missing_text = summary_handler(
+        (missing_position,), missing_fixture_ticket=91,
+    )._format_positions("MOCK_GOLD", (missing_position,))
+    assert "Floating +$0.00" in missing_text
+    assert "currency unavailable" not in missing_text
+
+    eur_position = replace(sample_position(ticket=92), floating_pl=Decimal("1.25"))
+    eur_text = summary_handler(
+        (eur_position,), account_currency="EUR",
+    )._format_positions("MOCK_GOLD", (eur_position,))
+    assert "Floating +1.25 EUR" in eur_text
+
+
 def test_broker_status_currency_is_account_scoped_when_market_values_change_between_reads():
     position = sample_position()
     changed_position = replace(position, current_price=Decimal("2312.51"), floating_pl=Decimal("0.01"))
@@ -519,7 +539,7 @@ def test_broker_status_currency_is_account_scoped_when_market_values_change_betw
 def test_status_does_not_assign_fixture_currency_when_a_position_fixture_is_missing():
     positions = (sample_position(ticket=81), sample_position(ticket=82))
     text = summary_handler(positions, missing_fixture_ticket=82)._format_positions("MOCK_GOLD", positions)
-    assert "Floating +0.00 (currency unavailable)" in text
+    assert "Floating +$0.00" in text
     assert "Basket breakeven: unavailable" in text
 
 

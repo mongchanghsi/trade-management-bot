@@ -262,9 +262,12 @@ def _money(value: Decimal | None, currency: str | None) -> str:
         return "Unavailable"
     amount = abs(value).quantize(Decimal("0.01"))
     sign = "−" if value < 0 else "+"
-    if currency == "USD":
+    # STATUS-only display fallback. This does not supply currency to any
+    # calculator, cost model, conversion, or broker analysis path.
+    display_currency = currency or "USD"
+    if display_currency == "USD":
         return f"{sign}${amount}"
-    return f"{sign}{amount} {currency}" if currency else f"{sign}{amount} (currency unavailable)"
+    return f"{sign}{amount} {display_currency}"
 
 
 def _shared_level(values) -> str:

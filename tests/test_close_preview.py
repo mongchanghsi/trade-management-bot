@@ -563,7 +563,7 @@ async def test_multiple_mock_scenario_status_close_half_and_fresh_status(capture
     initial_status = capture.messages[-1][0]
     assert provider.calls == ["MOCK_GOLD"]
     assert initial_status == (
-        "SIMULATED · ✅ 3 Mixed BUY/SELL positions on MOCK_GOLD · 0.75 lots · Floating +0.00 (currency unavailable)\n"
+        "SIMULATED · ✅ 3 Mixed BUY/SELL positions on MOCK_GOLD · 0.75 lots · Floating +$0.00\n"
         "Levels: SL Mixed · TP1 Mixed (3 active levels) · TP2 — · TP3 —\n"
         "Basket breakeven: unavailable (both BUY and SELL positions are open)"
     )

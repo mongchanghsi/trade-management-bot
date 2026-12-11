@@ -158,6 +158,104 @@ async def test_confirmed_uat_tp_batch_changes_only_previewed_ticket_and_preserve
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tick_time", "expected_fragment", "expected_age"),
+    [
+        (1000, "BATCH TP ASSIGNMENT PREVIEW", None),
+        (994, "TP preview unavailable: the latest MT5 quote is stale or future-dated. No changes were sent.", "6"),
+        (1001, "TP preview unavailable: the latest MT5 quote is stale or future-dated. No changes were sent.", "-1"),
+    ],
+)
+async def test_uat_tp_handler_quote_freshness_gates_preview_and_logs_sanitized_timestamps(
+    tmp_path, monkeypatch, caplog, tick_time, expected_fragment, expected_age,
+):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=2312.5, ask=2312.6, time=tick_time, time_msc=tick_time * 1000,
+    )
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/tp 2320", 1))
+    response, markup = capture.messages[-1]
+    assert expected_fragment in response
+    assert binding.sent == []
+    if expected_age is None:
+        assert markup is not None
+        assert "quote_age_seconds=" not in caplog.text
+    else:
+        assert markup is None
+        assert f"quote_age_seconds={expected_age}" in caplog.text
+        assert "tick_utc=" in caplog.text
+        assert "current_utc=" in caplog.text
+        assert "freshness_limit_seconds=5" in caplog.text
+        assert "98765" not in caplog.text
+        assert journal._data["commands"] == {}
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_confirmation_stale_quote_reports_nothing_sent_before_dispatch(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/tp 2320", 1))
+    _preview, markup = capture.messages[-1]
+    assert markup is not None
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=2312.5, ask=2312.6, time=994, time_msc=994000,
+    )
+    approve = next(
+        button.callback_data for row in markup.inline_keyboard for button in row
+        if button.text == "Confirm"
+    )
+    await dispatch(callback(approve, 2))
+
+    assert "TP confirmation unavailable: the latest MT5 quote is stale or future-dated. Nothing was sent." in capture.messages[-1][0]
+    assert binding.sent == []
+    assert journal._data["commands"] == {}
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_rejects_non_finite_clock_without_preview_or_dispatch(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    executor._clock = lambda: float("nan")
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/tp 2320", 1))
+
+    assert "TP preview unavailable" in capture.messages[-1][0]
+    assert capture.messages[-1][1] is None
+    assert binding.sent == []
+    assert journal._data["commands"] == {}
+
+
+def test_tick_milliseconds_prevent_false_stale_rejection_near_freshness_boundary(tmp_path):
+    _config, _provider, binding, executor, _journal = _setup(tmp_path)
+    executor._clock = lambda: 1000.2
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=2312.5, ask=2312.6, time=995, time_msc=995900,
+    )
+
+    assert executor.validate_take_profit_context(
+        "XAUUSD.demo", "BUY", Decimal("2320"),
+    ) is None
+
+
+@pytest.mark.asyncio
 async def test_uat_sl_3730_one_buy_previews_then_updates_only_after_confirmation(tmp_path, monkeypatch):
     config, provider, binding, executor, journal = _setup(tmp_path)
     config = replace(config, user_settings_path=tmp_path / "settings.json")

@@ -217,6 +217,7 @@ async def test_start_and_status_show_same_read_with_persistent_reply_keyboard(tm
         ["CLOSE ALL", "CLOSE 1/3", "CLOSE 1/2"],
         ["BE NOW", "BASKET BE"],
         ["30% + BE", "50% + BE"],
+        ["RISK"],
     ]
     before = len(provider.calls)
     await dispatch(app, command("/start", update_id=2))
@@ -252,6 +253,46 @@ async def test_position_action_button_posts_preview_and_keeps_panel_message(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callback_data", "label"),
+    [
+        ("status-action:close_30_be", "30% + BE"),
+        ("status-action:close_half_be", "50% + BE"),
+    ],
+)
+async def test_compound_panel_buttons_use_the_confirmed_preview_flow(
+    tmp_path, capture, callback_data, label,
+):
+    app, provider, simulator = app_with_mock(config(tmp_path))
+    await dispatch(app, command("/start"))
+    before_reads = len(provider.calls)
+
+    await dispatch(app, callback(callback_data, update_id=2))
+
+    preview, markup = capture.messages[-1]
+    assert preview.startswith(f"SIMULATED PREVIEW — {label}")
+    assert [
+        button.text for row in markup.inline_keyboard for button in row
+    ] == ["Confirm", "Cancel"]
+    assert len(provider.calls) == before_reads + 1
+    assert simulator.calls == []
+
+
+@pytest.mark.asyncio
+async def test_risk_reply_button_uses_same_immediate_handler_as_risk_command(tmp_path, capture):
+    app, provider, simulator = app_with_mock(config(tmp_path))
+
+    await dispatch(app, command("/risk"))
+    command_result = capture.messages[-1][0]
+    reads_after_command = len(provider.calls)
+    await dispatch(app, command("RISK", update_id=2))
+
+    assert capture.messages[-1][0] == command_result
+    assert len(provider.calls) == reads_after_command + 1
+    assert simulator.calls == []
+
+
+@pytest.mark.asyncio
 async def test_reply_keyboard_exact_text_routes_to_confirmed_action_and_unauthorized_text_is_rejected(tmp_path, capture):
     app, provider, simulator = app_with_mock(config(tmp_path))
     await dispatch(app, command("/status"))
@@ -259,6 +300,7 @@ async def test_reply_keyboard_exact_text_routes_to_confirmed_action_and_unauthor
         ["CLOSE ALL", "CLOSE 1/3", "CLOSE 1/2"],
         ["BE NOW", "BASKET BE"],
         ["30% + BE", "50% + BE"],
+        ["RISK"],
     ]
     before_reads = len(provider.calls)
     await dispatch(app, command("CLOSE ALL", update_id=2))

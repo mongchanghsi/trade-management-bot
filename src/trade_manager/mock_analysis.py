@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal
 
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .auth import authorized_private
 from .breakeven import (
@@ -474,6 +474,9 @@ def register_analysis_handlers(application: Application, handler: MockAnalysisHa
     application.bot_data["mock_analysis_handler"] = handler
     application.add_handler(CommandHandler("calc", _calc_command))
     application.add_handler(CommandHandler("risk", _risk_command))
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^RISK$"), _risk_text_button)
+    )
 
 
 async def _calc_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -481,6 +484,12 @@ async def _calc_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def _risk_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await context.application.bot_data["mock_analysis_handler"].risk_command(update, context)
+
+
+async def _risk_text_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Route the exact RISK reply-keyboard label through /risk's handler."""
+
     await context.application.bot_data["mock_analysis_handler"].risk_command(update, context)
 
 

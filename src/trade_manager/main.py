@@ -84,8 +84,27 @@ def build_application(
         StatusHandler(
             config,
             provider,
-            action_buttons_enabled=close_handler.action_flows_enabled,
-            available_actions=close_handler.available_action_names,
+            action_buttons_enabled=(
+                close_handler.action_flows_enabled
+                or (
+                    config.environment in {"uat", "prod"}
+                    and config.provider_mode == "mt5-demo"
+                    and not provider.is_simulated
+                )
+            ),
+            available_actions=(
+                frozenset({
+                    "close_all", "close_third", "close_half", "be_now",
+                    "basket_be", "close_30_be", "close_half_be", "risk",
+                })
+                if close_handler.action_flows_enabled
+                or (
+                    config.environment in {"uat", "prod"}
+                    and config.provider_mode == "mt5-demo"
+                    and not provider.is_simulated
+                )
+                else frozenset()
+            ),
             breakeven_provider=breakeven_provider,
             profit_calculator=profit_calculator,
             broker_analysis=broker_analysis,
@@ -117,9 +136,9 @@ def build_application(
             "close_third": "close_third" in close_handler.available_action_names,
             "close_half": "close_half" in close_handler.available_action_names,
             "be_now": "be_now" in close_handler.available_action_names,
-            "basket_be": close_handler.executor is None and close_handler.action_flows_enabled,
-            "close_30_be": close_handler.executor is None and close_handler.action_flows_enabled,
-            "close_half_be": close_handler.executor is None and close_handler.action_flows_enabled,
+            "basket_be": close_handler.action_flows_enabled,
+            "close_30_be": close_handler.action_flows_enabled,
+            "close_half_be": close_handler.action_flows_enabled,
         },
     )
     if broker_analysis is not None:

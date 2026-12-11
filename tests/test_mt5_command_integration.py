@@ -14,6 +14,7 @@ from telegram.ext import ContextTypes
 from trade_manager.close_recovery import CloseRecoveryJournal
 from trade_manager.main import build_application
 from trade_manager.mt5_execution import MT5TradeExecutor
+from trade_manager.mt5_analysis import MT5BrokerAnalysis
 from trade_manager.mt5_provider import WindowsMT5PositionProvider
 
 from test_mt5_execution import FakeWriteBinding, _setup
@@ -129,6 +130,38 @@ async def test_confirmed_uat_actions_use_normal_factory_and_dispatch_once(
 
     await dispatch(callback(approve, 3))
     assert len(binding.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_uat_panel_shows_blocked_compound_actions_and_rejects_taps_without_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    analysis = MT5BrokerAnalysis(provider, clock=lambda: 1000)
+    app = build_application(
+        config, provider, recovery_journal=journal, executor=executor,
+        broker_analysis=analysis,
+    )
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/status", 1))
+    _status_text, keyboard = capture.messages[-1]
+    assert [[button.text for button in row] for row in keyboard.keyboard] == [
+        ["CLOSE ALL", "CLOSE 1/3", "CLOSE 1/2"],
+        ["BE NOW", "BASKET BE"],
+        ["30% + BE", "50% + BE"],
+        ["RISK"],
+    ]
+
+    for update_id, action in enumerate(("close_30_be", "close_half_be"), start=2):
+        await dispatch(callback(f"status-action:{action}", update_id))
+        assert "broker cost attribution" in capture.messages[-1][0]
+        assert capture.messages[-1][1] is None
+        assert not binding.sent
 
 
 @pytest.mark.asyncio

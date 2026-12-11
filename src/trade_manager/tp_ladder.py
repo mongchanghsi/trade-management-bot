@@ -1406,7 +1406,12 @@ def register_tp_ladder_handlers(application: Application, handler: TPLadderHandl
     application.add_handler(CommandHandler("tp", _tp_command))
     application.add_handler(CommandHandler("tp_single", _tp_single_command))
     application.add_handler(CallbackQueryHandler(_tp_callback, pattern=r"^(?:settings:|tp-ladder:).+$"))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _tp_text))
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & ~filters.Regex(r"^RISK$"),
+            _tp_text,
+        )
+    )
 
 
 async def _settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

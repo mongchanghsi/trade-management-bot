@@ -25,6 +25,7 @@ ACTION_BUTTON_ROWS = (
     (("CLOSE ALL", "close_all"), ("CLOSE 1/3", "close_third"), ("CLOSE 1/2", "close_half")),
     (("BE NOW", "be_now"), ("BASKET BE", "basket_be")),
     (("30% + BE", "close_30_be"), ("50% + BE", "close_half_be")),
+    (("RISK", "risk"),),
 )
 
 

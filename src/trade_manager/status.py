@@ -113,14 +113,20 @@ class StatusHandler:
             self.config.environment,
         )
         broker_snapshot = None
+        broker_analysis_error = None
         if matching and self.broker_analysis is not None:
             try:
                 broker_snapshot = self.broker_analysis.read_snapshot()
+            except MT5AnalysisUnavailable as error:
+                broker_analysis_error = str(error)
             except Exception:
-                broker_snapshot = None
+                broker_analysis_error = "verified broker analysis inputs are unavailable"
         await self._reply(
             target,
-            self._format_positions(symbol, matching, broker_snapshot=broker_snapshot),
+            self._format_positions(
+                symbol, matching, broker_snapshot=broker_snapshot,
+                broker_analysis_error=broker_analysis_error,
+            ),
             reply_markup=self._action_keyboard(),
         )
 
@@ -165,6 +171,7 @@ class StatusHandler:
         positions: Sequence[PositionSnapshot],
         *,
         broker_snapshot=None,
+        broker_analysis_error: str | None = None,
     ) -> str:
         prefix = "SIMULATED · " if self.provider.is_simulated else ""
         if not positions:
@@ -179,6 +186,7 @@ class StatusHandler:
         tp_lines = _tp_levels(positions, mixed_sides=len(sides) > 1)
         breakeven = self._basket_breakeven(
             positions, mixed_sides=len(sides) > 1, broker_snapshot=broker_snapshot,
+            broker_analysis_error=broker_analysis_error,
         )
         count_label = "position" if len(positions) == 1 else "positions"
         return "\n".join((
@@ -209,11 +217,14 @@ class StatusHandler:
 
     def _basket_breakeven(
         self, positions: Sequence[PositionSnapshot], *, mixed_sides: bool, broker_snapshot,
+        broker_analysis_error: str | None = None,
     ) -> str:
         if mixed_sides:
             return "unavailable (both BUY and SELL positions are open)"
         if self.broker_analysis is not None:
             if broker_snapshot is None:
+                if broker_analysis_error and "quote" in broker_analysis_error.lower():
+                    return f"unavailable ({_safe_quote_failure_reason(broker_analysis_error)})"
                 return "unavailable (verified quote or broker inputs are unavailable)"
             # The broker adapter cannot attribute commission and fees to the
             # remaining volume, so a cost-adjusted target is not established.
@@ -268,6 +279,19 @@ def _money(value: Decimal | None, currency: str | None) -> str:
     if display_currency == "USD":
         return f"{sign}${amount}"
     return f"{sign}{amount} {display_currency}"
+
+
+def _safe_quote_failure_reason(reason: str) -> str:
+    lowered = reason.lower()
+    if "clock" in lowered:
+        return "quote freshness clock is unavailable"
+    if "future" in lowered:
+        return "quote timestamp is future-dated"
+    if "stale" in lowered:
+        return "quote is stale"
+    if "timestamp" in lowered:
+        return "quote timestamp is unavailable or invalid"
+    return "quote is unavailable or invalid"
 
 
 def _shared_level(values) -> str:

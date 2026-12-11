@@ -225,6 +225,27 @@ async def test_uat_tp_confirmation_stale_quote_reports_nothing_sent_before_dispa
 
 
 @pytest.mark.asyncio
+async def test_uat_sl_stale_quote_returns_preview_failure_without_dispatch(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=2312.5, ask=2312.6, time=994, time_msc=994_000,
+    )
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/sl 2305", 1))
+
+    assert "SL preview unavailable: fresh broker quote or stop constraints could not be verified." in capture.messages[-1][0]
+    assert capture.messages[-1][1] is None
+    assert binding.sent == []
+    assert journal._data["commands"] == {}
+
+
+@pytest.mark.asyncio
 async def test_uat_tp_rejects_non_finite_clock_without_preview_or_dispatch(tmp_path, monkeypatch):
     config, provider, binding, executor, journal = _setup(tmp_path)
     config = replace(config, user_settings_path=tmp_path / "settings.json")

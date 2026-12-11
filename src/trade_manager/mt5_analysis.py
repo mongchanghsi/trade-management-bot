@@ -14,6 +14,11 @@ from typing import Any
 
 from .models import PositionProviderUnavailable, PositionSnapshot
 from .mt5_provider import WindowsMT5PositionProvider
+from .mt5_quote import (
+    DEFAULT_MT5_MAX_QUOTE_AGE_SECONDS,
+    MT5QuoteTimeError,
+    validate_mt5_quote_time,
+)
 
 
 class MT5AnalysisUnavailable(Exception):
@@ -83,7 +88,7 @@ class MT5BrokerAnalysis:
         provider: WindowsMT5PositionProvider,
         *,
         clock=time.time,
-        maximum_quote_age_seconds: Decimal = Decimal("5"),
+        maximum_quote_age_seconds: Decimal = DEFAULT_MT5_MAX_QUOTE_AGE_SECONDS,
     ) -> None:
         if not isinstance(maximum_quote_age_seconds, Decimal) or not maximum_quote_age_seconds.is_finite() or maximum_quote_age_seconds <= 0:
             raise ValueError("maximum quote age must be a positive finite Decimal")
@@ -158,12 +163,12 @@ class MT5BrokerAnalysis:
             tick_size = _decimal_field(symbol_info, "trade_tick_size")
             if tick_size <= 0:
                 raise MT5AnalysisUnavailable("broker price tick size is invalid")
-            quote_time = _quote_timestamp(tick)
-            age = Decimal(str(self._clock())) - quote_time
-            if age < 0:
-                raise MT5AnalysisUnavailable("quote timestamp is future-dated")
-            if age > self._maximum_quote_age_seconds:
-                raise MT5AnalysisUnavailable("quote is stale for broker analysis")
+            quote_freshness = validate_mt5_quote_time(
+                tick, now_seconds=self._clock(),
+                maximum_age_seconds=self._maximum_quote_age_seconds,
+            )
+            quote_time = quote_freshness.timestamp_seconds
+            age = quote_freshness.age_seconds
 
             after = provider._read_identity()
             provider._verify_identity(after)
@@ -191,6 +196,9 @@ class MT5BrokerAnalysis:
         except MT5AnalysisUnavailable:
             provider.disconnect()
             raise
+        except MT5QuoteTimeError as error:
+            provider.disconnect()
+            raise MT5AnalysisUnavailable(str(error)) from error
         except PositionProviderUnavailable as error:
             provider.disconnect()
             raise MT5AnalysisUnavailable(str(error)) from error
@@ -302,15 +310,3 @@ def _strict_int_field(record: Any, field: str) -> int:
     if isinstance(value, bool) or result != value:
         raise MT5AnalysisUnavailable(f"MT5 {field} is invalid")
     return result
-
-
-def _quote_timestamp(tick: Any) -> Decimal:
-    # Prefer millisecond precision when MetaTrader supplies it; retain its
-    # documented second timestamp as a compatibility fallback.
-    value = getattr(tick, "time_msc", None)
-    if value not in {None, 0}:
-        return _decimal(value) / Decimal("1000")
-    value = getattr(tick, "time", None)
-    if value in {None, 0}:
-        raise MT5AnalysisUnavailable("quote timestamp is unavailable")
-    return _decimal(value)

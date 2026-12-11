@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import replace
 from decimal import Decimal
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -205,6 +207,43 @@ def test_snapshot_distinguishes_genuine_empty_positions_from_unavailable(tmp_pat
 
 
 @pytest.mark.parametrize(
+    ("tick", "expected"),
+    [
+        (SimpleNamespace(bid=2312.4, ask=2312.5, time=999, time_msc=999_750), Decimal("999.75")),
+        (SimpleNamespace(bid=2312.4, ask=2312.5, time=1000, time_msc=0), Decimal("1000")),
+    ],
+)
+def test_snapshot_normalizes_valid_milliseconds_and_seconds_fallback(tmp_path, tick, expected):
+    analysis, _provider, binding = _make_analysis(tmp_path)
+    binding.tick = tick
+    snapshot = analysis.read_snapshot()
+    assert snapshot.quote_time == expected
+    assert snapshot.quote_age_seconds == Decimal("1000") - expected
+
+
+def test_snapshot_timestamp_validation_is_independent_of_non_utc_host_timezone(tmp_path, monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("this host runtime does not expose tzset")
+    previous = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "Pacific/Honolulu")
+    time.tzset()
+    try:
+        analysis, _provider, binding = _make_analysis(tmp_path)
+        binding.tick = SimpleNamespace(
+            bid=2312.4, ask=2312.5, time=999, time_msc=999_750,
+        )
+        snapshot = analysis.read_snapshot()
+        assert snapshot.quote_time == Decimal("999.75")
+        assert snapshot.quote_age_seconds == Decimal("0.25")
+    finally:
+        if previous is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", previous)
+        time.tzset()
+
+
+@pytest.mark.parametrize(
     ("attribute", "value", "reason"),
     [
         ("orders", None, "account-wide MT5 active-order read failed"),
@@ -344,6 +383,55 @@ async def test_normal_application_factory_routes_uat_calc_to_broker_calculation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command_text", "tick_time", "expected"),
+    [
+        ("/risk", 994, "quote is stale"),
+        ("/calc 25", 994, "quote is stale"),
+        ("/risk", 1001, "quote timestamp is future-dated"),
+        ("/calc -25", 1001, "quote timestamp is future-dated"),
+    ],
+)
+async def test_risk_and_calc_handlers_report_freshness_failures_distinctly(
+    tmp_path, monkeypatch, command_text, tick_time, expected,
+):
+    analysis, provider, binding = _make_analysis(tmp_path)
+    binding.tick = SimpleNamespace(
+        bid=2312.4, ask=2312.5, time=tick_time, time_msc=tick_time * 1000,
+    )
+    app = build_application(provider.config, provider, broker_analysis=analysis)
+    app.bot._bot_user = User(id=999, first_name="Synthetic", is_bot=True, username="synthetic")
+    messages: list[str] = []
+
+    async def capture(_message: Message, text: str, **_kwargs: Any) -> None:
+        messages.append(text)
+
+    monkeypatch.setattr(Message, "reply_text", capture)
+    command_name = command_text.split()[0]
+    message = Message(
+        message_id=1, date=datetime.now(timezone.utc), chat=Chat(id=1, type="private"),
+        from_user=User(id=1, first_name="Owner", is_bot=False), text=command_text,
+        entities=[MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=len(command_name))],
+    )
+    update = Update(update_id=1, message=message)
+    update.set_bot(app.bot)
+    message.set_bot(app.bot)
+    handler = next(
+        item for item in app.handlers[0]
+        if (check := item.check_update(update)) is not None and check is not False
+    )
+    check = handler.check_update(update)
+    context = ContextTypes.DEFAULT_TYPE.from_update(update, app)
+    handler.collect_additional_context(context, update, app, check)
+    await handler.handle_update(update, app, check, context)
+
+    assert messages[0].startswith("Unavailable —")
+    assert expected in messages[0]
+    assert "commission" not in messages[0]
+    assert not {"order_send", "order_check"} & set(binding.calls)
+
+
+@pytest.mark.asyncio
 async def test_broker_calc_preserves_three_decimal_tick_precision(tmp_path, monkeypatch):
     analysis, provider, binding = _make_analysis(tmp_path)
     binding.symbol.trade_tick_size = 0.001
@@ -423,6 +511,48 @@ async def test_normal_application_factory_routes_risk_and_never_uses_mock(tmp_pa
     messages.clear()
     await handler.handle_update(update, app, check, context)
     assert messages and messages[0].startswith("Unavailable —")
+
+
+@pytest.mark.asyncio
+async def test_status_keeps_positions_visible_when_only_broker_be_quote_is_stale(tmp_path, monkeypatch):
+    analysis, provider, binding = _make_analysis(tmp_path)
+    binding.tick = SimpleNamespace(
+        bid=2312.4, ask=2312.5, time=994, time_msc=994_000,
+    )
+    app = build_application(provider.config, provider, broker_analysis=analysis)
+    app.bot._bot_user = User(id=999, first_name="Synthetic", is_bot=True, username="synthetic")
+    messages: list[str] = []
+
+    async def capture(_message: Message, text: str, **_kwargs: Any) -> None:
+        messages.append(text)
+
+    monkeypatch.setattr(Message, "reply_text", capture)
+    message = Message(
+        message_id=1, date=datetime.now(timezone.utc), chat=Chat(id=1, type="private"),
+        from_user=User(id=1, first_name="Owner", is_bot=False), text="/status",
+        entities=[MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=7)],
+    )
+    update = Update(update_id=1, message=message)
+    update.set_bot(app.bot)
+    message.set_bot(app.bot)
+    handler = next(
+        item for item in app.handlers[0]
+        if (check := item.check_update(update)) is not None and check is not False
+    )
+    check = handler.check_update(update)
+    context = ContextTypes.DEFAULT_TYPE.from_update(update, app)
+    handler.collect_additional_context(context, update, app, check)
+    await handler.handle_update(update, app, check, context)
+
+    assert "1 BUY position on XAUUSD.demo" in messages[0]
+    assert "Basket breakeven: unavailable (quote is stale)" in messages[0]
+    assert "No open positions." not in messages[0]
+
+    analysis._clock = lambda: float("nan")
+    messages.clear()
+    await handler.handle_update(update, app, check, context)
+    assert "1 BUY position on XAUUSD.demo" in messages[0]
+    assert "Basket breakeven: unavailable (quote freshness clock is unavailable)" in messages[0]
 
 
 @pytest.mark.asyncio

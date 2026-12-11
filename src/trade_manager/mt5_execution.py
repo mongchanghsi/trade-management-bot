@@ -7,11 +7,9 @@ its request from a fresh exact-ticket snapshot.
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Protocol
 
@@ -20,8 +18,11 @@ from .config import AppConfig
 from .close_recovery import CloseJournalError, CloseRecoveryJournal
 from .models import PositionProviderUnavailable, PositionSnapshot
 from .mt5_provider import MT5ReadBinding, WindowsMT5PositionProvider
-
-LOGGER = logging.getLogger(__name__)
+from .mt5_quote import (
+    DEFAULT_MT5_MAX_QUOTE_AGE_SECONDS,
+    MT5QuoteTimeError,
+    validate_mt5_quote_time,
+)
 
 
 class MT5WriteBinding(MT5ReadBinding, Protocol):
@@ -70,7 +71,7 @@ class MT5TradeExecutor:
         recovery_journal: CloseRecoveryJournal | None = None,
         *,
         clock=time.time,
-        maximum_quote_age_seconds: Decimal = Decimal("5"),
+        maximum_quote_age_seconds: Decimal = DEFAULT_MT5_MAX_QUOTE_AGE_SECONDS,
         deviation_points: int = 20,
     ) -> None:
         if config.environment not in {"uat", "prod"}:
@@ -451,36 +452,15 @@ class MT5TradeExecutor:
         tick = self._get_binding().symbol_info_tick(symbol)
         if tick is None:
             raise PositionProviderUnavailable("current symbol quote is unavailable")
-        # MetaTrader's MqlTick.time is Unix epoch seconds in UTC and time_msc
-        # is the corresponding milliseconds field. Prefer milliseconds to
-        # retain subsecond precision; the executor clock is epoch seconds.
-        timestamp_seconds = _optional_finite_decimal(getattr(tick, "time", None))
-        timestamp_milliseconds = _optional_finite_decimal(getattr(tick, "time_msc", None))
-        if timestamp_milliseconds is not None and timestamp_milliseconds > 0:
-            effective_timestamp = timestamp_milliseconds / Decimal("1000")
-        elif timestamp_seconds is not None:
-            effective_timestamp = timestamp_seconds
-        else:
-            raise PositionProviderUnavailable("quote timestamp is unavailable")
-        now = Decimal(str(self._clock()))
-        if not now.is_finite():
-            raise PositionProviderUnavailable("current UTC clock is unavailable")
-        age = now - effective_timestamp
-        if age < 0 or age > self._maximum_quote_age_seconds:
-            try:
-                tick_utc = datetime.fromtimestamp(float(effective_timestamp), timezone.utc).isoformat()
-                current_utc = datetime.fromtimestamp(float(now), timezone.utc).isoformat()
-            except (OverflowError, OSError, ValueError):
-                tick_utc = "unrepresentable"
-                current_utc = "unrepresentable"
-            LOGGER.warning(
-                "event=mt5_quote_freshness_rejected tick_time_seconds=%s tick_time_msc=%s "
-                "effective_tick_epoch_seconds=%s tick_utc=%s current_utc=%s "
-                "quote_age_seconds=%s freshness_limit_seconds=%s",
-                timestamp_seconds, timestamp_milliseconds, effective_timestamp, tick_utc, current_utc,
-                age, self._maximum_quote_age_seconds,
+        try:
+            validate_mt5_quote_time(
+                tick, now_seconds=self._clock(),
+                maximum_age_seconds=self._maximum_quote_age_seconds,
             )
-            raise PositionProviderUnavailable("symbol quote is stale or future-dated")
+        except MT5QuoteTimeError as error:
+            if error.reason in {"stale", "future"}:
+                raise PositionProviderUnavailable("symbol quote is stale or future-dated") from error
+            raise PositionProviderUnavailable(str(error)) from error
         bid, ask = _decimal_field(tick, "bid"), _decimal_field(tick, "ask")
         if bid <= 0 or ask <= 0:
             raise PositionProviderUnavailable("current bid/ask is invalid")
@@ -540,16 +520,6 @@ def _decimal_field(record: Any, name: str) -> Decimal:
     if not value.is_finite():
         raise PositionProviderUnavailable(f"MT5 {name} is invalid")
     return value
-
-
-def _optional_finite_decimal(value: Any) -> Decimal | None:
-    if value is None:
-        return None
-    try:
-        parsed = Decimal(str(value))
-    except Exception:
-        return None
-    return parsed if parsed.is_finite() else None
 
 
 def _strict_positive_int(value: Any) -> int | None:

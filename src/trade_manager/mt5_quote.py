@@ -26,6 +26,7 @@ class MT5QuoteTime:
     age_seconds: Decimal
     raw_time_seconds: Decimal | None
     raw_time_milliseconds: Decimal | None
+    applied_server_offset_minutes: int
 
 
 def validate_mt5_quote_time(
@@ -33,15 +34,20 @@ def validate_mt5_quote_time(
     *,
     now_seconds: Any,
     maximum_age_seconds: Decimal,
+    server_offset_minutes: int = 0,
 ) -> MT5QuoteTime:
     """Normalize MT5 epoch timestamps and fail closed outside the age window.
 
     `MqlTick.time_msc` is preferred to retain subsecond precision. If it is
-    missing or invalid, `MqlTick.time` is used. Both are epoch UTC values;
-    `now_seconds` is expected in the same epoch-second domain.
+    missing or invalid, `MqlTick.time` is used. With a zero correction, their
+    epoch values are interpreted as UTC. A nonzero correction is passed only
+    after the caller verifies the explicitly pinned UAT server. `now_seconds`
+    is expected in the UTC epoch-second domain.
     """
 
-    timestamp, raw_time_seconds, raw_time_milliseconds = normalize_mt5_quote_timestamp(tick)
+    timestamp, raw_time_seconds, raw_time_milliseconds = normalize_mt5_quote_timestamp(
+        tick, server_offset_minutes=server_offset_minutes,
+    )
 
     now = _finite_decimal(now_seconds)
     if now is None:
@@ -50,16 +56,24 @@ def validate_mt5_quote_time(
         raise MT5QuoteTimeError("limit_invalid", "maximum quote age is invalid")
 
     age = now - timestamp
+    tick_utc = _utc_iso(timestamp)
+    current_utc = _utc_iso(now)
+    LOGGER.info(
+        "event=mt5_quote_timestamp raw_time_seconds=%s raw_time_msc=%s "
+        "applied_server_offset_minutes=%s normalized_tick_utc=%s current_utc=%s "
+        "signed_quote_age_seconds=%s freshness_limit_seconds=%s",
+        raw_time_seconds, raw_time_milliseconds, server_offset_minutes,
+        tick_utc, current_utc, age, maximum_age_seconds,
+    )
     if age < 0 or age > maximum_age_seconds:
         reason = "future" if age < 0 else "stale"
-        tick_utc = _utc_iso(timestamp)
-        current_utc = _utc_iso(now)
         LOGGER.warning(
             "event=mt5_quote_freshness_rejected tick_time_seconds=%s tick_time_msc=%s "
-            "effective_tick_epoch_seconds=%s tick_utc=%s current_utc=%s "
-            "quote_age_seconds=%s freshness_limit_seconds=%s",
-            raw_time_seconds, raw_time_milliseconds, timestamp, tick_utc, current_utc,
-            age, maximum_age_seconds,
+            "applied_server_offset_minutes=%s normalized_tick_epoch_seconds=%s "
+            "tick_utc=%s normalized_tick_utc=%s current_utc=%s quote_age_seconds=%s "
+            "signed_quote_age_seconds=%s freshness_limit_seconds=%s",
+            raw_time_seconds, raw_time_milliseconds, server_offset_minutes,
+            timestamp, tick_utc, tick_utc, current_utc, age, age, maximum_age_seconds,
         )
         message = "quote timestamp is future-dated" if reason == "future" else "quote is stale"
         raise MT5QuoteTimeError(reason, message)
@@ -69,13 +83,30 @@ def validate_mt5_quote_time(
         age_seconds=age,
         raw_time_seconds=raw_time_seconds,
         raw_time_milliseconds=raw_time_milliseconds,
+        applied_server_offset_minutes=server_offset_minutes,
     )
 
 
 def normalize_mt5_quote_timestamp(
     tick: Any,
+    *,
+    server_offset_minutes: int = 0,
 ) -> tuple[Decimal, Decimal | None, Decimal | None]:
-    """Return normalized epoch seconds plus raw MT5 time/time_msc values."""
+    """Return normalized epoch seconds plus unchanged raw MT5 time fields.
+
+    A positive explicitly configured server offset is subtracted from the raw
+    timestamp. Callers must scope a nonzero value to the verified server.
+    """
+
+    if (
+        isinstance(server_offset_minutes, bool)
+        or not isinstance(server_offset_minutes, int)
+        or server_offset_minutes not in {0, 120}
+    ):
+        raise MT5QuoteTimeError(
+            "offset_invalid",
+            "server timestamp offset must be zero or the supported UAT correction of 120 minutes",
+        )
 
     raw_time_seconds = _finite_decimal(getattr(tick, "time", None))
     raw_time_milliseconds = _finite_decimal(getattr(tick, "time_msc", None))
@@ -85,6 +116,7 @@ def normalize_mt5_quote_timestamp(
         timestamp = raw_time_seconds
     else:
         raise MT5QuoteTimeError("timestamp_missing", "quote timestamp is unavailable")
+    timestamp -= Decimal(server_offset_minutes) * Decimal("60")
     return timestamp, raw_time_seconds, raw_time_milliseconds
 
 

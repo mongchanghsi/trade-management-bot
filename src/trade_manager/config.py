@@ -31,11 +31,29 @@ class AppConfig:
     mt5_expected_account_mode: str | None = None
     mt5_expected_terminal_build: int | None = None
     mt5_expected_package_version: str = "5.0.6231"
+    mt5_uat_tick_timestamp_offset_minutes: int = 0
+    mt5_uat_tick_timestamp_offset_server: str | None = None
     mt5_portable: bool = False
     mt5_init_timeout_ms: int = 60_000
     prod_writes_enabled: bool = False
     confirmation_ttl_seconds: int = 60
     mock_scenario: MockScenario = "multiple"
+
+    def quote_timestamp_offset_minutes_for_verified_server(self, server: str) -> int:
+        """Return the explicitly configured UAT-only correction after server binding."""
+
+        offset = self.mt5_uat_tick_timestamp_offset_minutes
+        if offset == 0:
+            return 0
+        if (
+            self.environment != "uat"
+            or offset != 120
+            or not self.mt5_uat_tick_timestamp_offset_server
+            or self.mt5_expected_server != self.mt5_uat_tick_timestamp_offset_server
+            or server != self.mt5_uat_tick_timestamp_offset_server
+        ):
+            raise ValueError("UAT tick timestamp correction is not bound to the verified server")
+        return offset
 
     @classmethod
     def from_environment(cls) -> "AppConfig":
@@ -94,6 +112,15 @@ class AppConfig:
         prod_writes_enabled = raw_prod_writes == "true"
         if prod_writes_enabled and environment != "prod":
             raise ValueError("TRADE_MANAGER_PROD_WRITES_ENABLED=true is valid only in prod")
+        offset_name = "MT5_UAT_TICK_TIMESTAMP_OFFSET_MINUTES"
+        server_name = "MT5_UAT_TICK_TIMESTAMP_OFFSET_SERVER"
+        raw_tick_offset = os.environ.get(offset_name, "").strip()
+        tick_offset_server = os.environ.get(server_name, "").strip()
+        if environment != "uat" and (raw_tick_offset or tick_offset_server):
+            raise ValueError(
+                "MT5_UAT_TICK_TIMESTAMP_OFFSET_* settings are valid only in UAT; "
+                "remove them from local or prod configuration"
+            )
         legacy_provider = os.environ.get("TRADE_MANAGER_PROVIDER", "").strip().lower()
         if legacy_provider:
             expected_legacy_provider = provider_mode
@@ -156,6 +183,24 @@ class AppConfig:
                 raise ValueError("MT5 login, terminal build and timeout must be positive")
             if expected_mode not in ACCOUNT_MODES:
                 raise ValueError("MT5_EXPECTED_ACCOUNT_MODE must be retail_hedging, retail_netting, or exchange")
+            if raw_tick_offset:
+                try:
+                    tick_offset_minutes = int(raw_tick_offset)
+                except ValueError as error:
+                    raise ValueError(f"{offset_name} must be 120 when enabled") from error
+                if tick_offset_minutes != 120:
+                    raise ValueError(f"{offset_name} accepts only 120 or an omitted UTC default")
+                if not tick_offset_server:
+                    raise ValueError(f"{server_name} must exactly identify the verified UAT server")
+                if tick_offset_server != expected_server:
+                    raise ValueError(
+                        f"{server_name} must exactly match MT5_EXPECTED_SERVER; "
+                        "server matching is case-sensitive"
+                    )
+            else:
+                tick_offset_minutes = 0
+                if tick_offset_server:
+                    raise ValueError(f"{server_name} requires {offset_name}=120")
             portable_text = os.environ.get("MT5_PORTABLE", "false").strip().lower()
             if portable_text not in {"true", "false"}:
                 raise ValueError("MT5_PORTABLE must be 'true' or 'false'")
@@ -167,6 +212,8 @@ class AppConfig:
                 "mt5_expected_account_mode": expected_mode,
                 "mt5_expected_terminal_build": terminal_build,
                 "mt5_expected_package_version": package_version,
+                "mt5_uat_tick_timestamp_offset_minutes": tick_offset_minutes,
+                "mt5_uat_tick_timestamp_offset_server": tick_offset_server or None,
                 "mt5_portable": portable_text == "true",
                 "mt5_init_timeout_ms": timeout_ms,
             }

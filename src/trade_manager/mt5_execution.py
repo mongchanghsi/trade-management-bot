@@ -448,7 +448,16 @@ class MT5TradeExecutor:
         return info
 
     def _verified_tick(self, symbol: str) -> Any:
-        self.provider._verify_identity(self.provider._read_identity())
+        identity = self.provider._read_identity()
+        self.provider._verify_identity(identity)
+        try:
+            server_offset_minutes = self.config.quote_timestamp_offset_minutes_for_verified_server(
+                identity.server,
+            )
+        except ValueError as error:
+            raise PositionProviderUnavailable(
+                "configured quote timestamp correction is not bound to the verified server"
+            ) from error
         tick = self._get_binding().symbol_info_tick(symbol)
         if tick is None:
             raise PositionProviderUnavailable("current symbol quote is unavailable")
@@ -456,6 +465,7 @@ class MT5TradeExecutor:
             validate_mt5_quote_time(
                 tick, now_seconds=self._clock(),
                 maximum_age_seconds=self._maximum_quote_age_seconds,
+                server_offset_minutes=server_offset_minutes,
             )
         except MT5QuoteTimeError as error:
             if error.reason in {"stale", "future"}:
@@ -542,6 +552,8 @@ def _execution_identity(config: AppConfig) -> tuple[object, ...]:
         config.mt5_expected_account_mode,
         config.mt5_expected_terminal_build,
         config.mt5_expected_package_version,
+        config.mt5_uat_tick_timestamp_offset_minutes,
+        config.mt5_uat_tick_timestamp_offset_server,
         config.mt5_portable,
         config.prod_writes_enabled,
     )

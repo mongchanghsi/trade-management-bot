@@ -231,6 +231,151 @@ async def test_uat_tp_handler_quote_freshness_gates_preview_and_logs_sanitized_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command_text", "post_offset_age"),
+    [
+        ("/tp 2320", Decimal("6")),
+        ("/tp 2320", Decimal("-1")),
+        ("/sl 2305", Decimal("6")),
+        ("/sl 2305", Decimal("-1")),
+    ],
+)
+async def test_uat_tp_and_sl_keep_rejecting_quotes_stale_or_future_after_offset(
+    tmp_path, monkeypatch, caplog, command_text, post_offset_age,
+):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(
+        config,
+        user_settings_path=tmp_path / "settings.json",
+        mt5_uat_tick_timestamp_offset_minutes=120,
+        mt5_uat_tick_timestamp_offset_server=config.mt5_expected_server,
+    )
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    now = Decimal("1797009185.234787")
+    raw_milliseconds = int((now - post_offset_age + Decimal("7200")) * 1000)
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=2312.5,
+        ask=2312.6,
+        time=raw_milliseconds // 1000,
+        time_msc=raw_milliseconds,
+    )
+    executor._clock = lambda: float(now)
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command(command_text, 1))
+
+    response, markup = capture.messages[-1]
+    if command_text.startswith("/tp"):
+        assert response == "TP preview unavailable: the latest MT5 quote is stale or future-dated. No changes were sent."
+    else:
+        assert response.startswith("SL preview unavailable: fresh broker quote or stop constraints could not be verified.")
+    assert markup is None
+    assert binding.sent == []
+    assert journal._data["commands"] == {}
+    assert "tick_time_seconds=" in caplog.text
+    assert "tick_time_msc=" in caplog.text
+    assert "applied_server_offset_minutes=120" in caplog.text
+    assert "normalized_tick_utc=" in caplog.text
+    assert "signed_quote_age_seconds=" in caplog.text
+    assert "98765" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command_text", ["/tp 2320", "/sl 2305"])
+async def test_uat_tp_and_sl_confirmed_writes_accept_the_supplied_fresh_timestamp_pair_after_offset(
+    tmp_path, monkeypatch, command_text,
+):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(
+        config,
+        user_settings_path=tmp_path / "settings.json",
+        mt5_uat_tick_timestamp_offset_minutes=120,
+        mt5_uat_tick_timestamp_offset_server=config.mt5_expected_server,
+    )
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    now = Decimal("1797009185.234787")
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=2312.5,
+        ask=2312.6,
+        time=1797016385,
+        time_msc=1797016385175,
+    )
+    executor._clock = lambda: float(now)
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command(command_text, 1))
+
+    response, markup = capture.messages[-1]
+    assert "preview" in response.lower()
+    assert markup is not None
+    assert binding.sent == []
+    assert journal._data["commands"] == {}
+
+    approve = next(
+        button.callback_data for row in markup.inline_keyboard for button in row
+        if button.text == "Confirm"
+    )
+    await dispatch(callback(approve, 2))
+
+    assert len(binding.sent) == 1
+    assert binding.sent[0]["action"] == binding.TRADE_ACTION_SLTP
+    assert binding.sent[0]["position"] == 98765
+    if command_text.startswith("/tp"):
+        assert binding.sent[0]["tp"] == 2320.0
+        assert binding.position.sl == 2300.0
+    else:
+        assert binding.sent[0]["sl"] == 2305.0
+        assert binding.position.tp == 2320.0
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_confirmation_rejects_quote_that_becomes_stale_after_offset(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(
+        config,
+        user_settings_path=tmp_path / "settings.json",
+        mt5_uat_tick_timestamp_offset_minutes=120,
+        mt5_uat_tick_timestamp_offset_server=config.mt5_expected_server,
+    )
+    provider.config = config
+    executor.config = config
+    executor.provider = provider
+    now = Decimal("1797009185.234787")
+    executor._clock = lambda: float(now)
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=2312.5, ask=2312.6, time=1797016385, time_msc=1797016385175,
+    )
+    await dispatch(command("/tp 2320", 1))
+    _preview, markup = capture.messages[-1]
+    assert markup is not None
+    assert binding.sent == []
+
+    # Corrected quote time is now six seconds old; the original approval cannot
+    # dispatch through the unchanged five-second revalidation gate.
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=2312.5, ask=2312.6, time=1797016379, time_msc=1797016379000,
+    )
+    approve = next(
+        button.callback_data for row in markup.inline_keyboard for button in row
+        if button.text == "Confirm"
+    )
+    await dispatch(callback(approve, 2))
+
+    assert "TP confirmation unavailable: the latest MT5 quote is stale or future-dated. Nothing was sent." in capture.messages[-1][0]
+    assert binding.sent == []
+    assert journal._data["commands"] == {}
+
+
+@pytest.mark.asyncio
 async def test_uat_tp_confirmation_stale_quote_reports_nothing_sent_before_dispatch(tmp_path, monkeypatch):
     config, provider, binding, executor, journal = _setup(tmp_path)
     config = replace(config, user_settings_path=tmp_path / "settings.json")

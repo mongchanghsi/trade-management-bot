@@ -55,6 +55,9 @@ MT5_EXPECTED_TERMINAL_BUILD=<observed terminal build>
 MT5_EXPECTED_PACKAGE_VERSION=5.0.6231
 MT5_PORTABLE=false
 MT5_INIT_TIMEOUT_MS=60000
+# Set only after the sanitized +7200-second UAT observation is verified:
+MT5_UAT_TICK_TIMESTAMP_OFFSET_MINUTES=120
+MT5_UAT_TICK_TIMESTAMP_OFFSET_SERVER=<exact MT5_EXPECTED_SERVER value>
 TELEGRAM_BOT_TOKEN=<dedicated UAT token>
 TELEGRAM_ALLOWED_USER_IDS=<your numeric user ID>
 ```
@@ -72,6 +75,7 @@ TELEGRAM_ALLOWED_USER_IDS=<your numeric user ID>
 - [ ] **Exact symbol and empty result.** If the terminal has unrelated positions, verify those are excluded. When no positions match, expect the empty response rather than a connection error.
 - [ ] **Fresh read.** Send `/status` twice when MT5's values have changed and compare each result with the terminal at that time. Do not place an order to create a test fixture.
 - [ ] **Read-only checks first.** Complete the Phase 2 identity, data-path, symbol, populated/empty, disconnect/recovery, and cursor checklist before any demo write. `/status`, `/risk`, and `/calc` use the bound broker and never fall back to fixtures. `/risk` reports actual account fields, but stop-out and margin-call price estimates remain unavailable when other exposure or future used-margin behavior is not modeled. It must use `margin_so_so` for stop-out and keep `margin_so_call` separate. `/calc` reports its broker-calculated floating estimate, current swap, and price-unit distance; commission and fees remain excluded from the broker calculator. Neither command writes.
+- [ ] **UAT quote timestamp correction.** If enabling the observed UAT correction, set `MT5_UAT_TICK_TIMESTAMP_OFFSET_MINUTES=120` and `MT5_UAT_TICK_TIMESTAMP_OFFSET_SERVER` to the exact case-sensitive `MT5_EXPECTED_SERVER` value in the private UAT `.env`. Restart the UAT process and confirm logs show raw tick values, applied offset 120, normalized UTC, and age within 0–5 seconds. Verify `/risk` and `/calc` first, then `/tp <price>` and `/sl <price>` previews without Confirm. Production must have no UAT offset settings. Seasonal offset behavior is still pending broker evidence; if normalized quotes become stale/future-dated, leave affected actions blocked.
 - [ ] **Unauthorized access.** Test from a non-allowlisted account and from a group. Expect no position data and no actionable panel.
 - [ ] **Identity mismatch.** Stop the bot. Temporarily change one expected field at a time, such as build, login, server, data folder, or symbol. Relaunch against the same isolated demo terminal. Expect startup refusal or an unavailable response with no data and no mock fallback. Restore the field and verify a successful read. Do not connect to a live account to test rejection.
 - [ ] **Disconnect and recovery.** Follow the isolated terminal disconnect procedure in the deployment guide. Confirm reads report unavailable when the terminal is genuinely disconnected. Restore the connection and verify a fresh read. If the integration automatically reconnects or relaunches the terminal, record what happened and leave the failure case blocked unless reproduced.

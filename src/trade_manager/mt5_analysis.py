@@ -166,6 +166,9 @@ class MT5BrokerAnalysis:
             quote_freshness = validate_mt5_quote_time(
                 tick, now_seconds=self._clock(),
                 maximum_age_seconds=self._maximum_quote_age_seconds,
+                server_offset_minutes=provider.config.quote_timestamp_offset_minutes_for_verified_server(
+                    before.server,
+                ),
             )
             quote_time = quote_freshness.timestamp_seconds
             age = quote_freshness.age_seconds

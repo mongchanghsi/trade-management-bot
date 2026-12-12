@@ -165,6 +165,8 @@ def _write_identity(config: AppConfig) -> tuple[object, ...]:
         config.mt5_expected_account_mode,
         config.mt5_expected_terminal_build,
         config.mt5_expected_package_version,
+        config.mt5_uat_tick_timestamp_offset_minutes,
+        config.mt5_uat_tick_timestamp_offset_server,
         config.mt5_portable,
         config.prod_writes_enabled,
     )

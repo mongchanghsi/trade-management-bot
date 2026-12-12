@@ -17,6 +17,7 @@ from trade_manager.config import AppConfig
 from trade_manager.main import build_application
 from trade_manager.mt5_analysis import MT5AnalysisUnavailable, MT5BrokerAnalysis
 from trade_manager.mt5_provider import WindowsMT5PositionProvider
+from trade_manager.mt5_quote import MT5QuoteTimeError, validate_mt5_quote_time
 
 
 class FakeAnalysisBinding:
@@ -221,6 +222,91 @@ def test_snapshot_normalizes_valid_milliseconds_and_seconds_fallback(tmp_path, t
     assert snapshot.quote_age_seconds == Decimal("1000") - expected
 
 
+def test_supplied_uat_timestamp_pair_uses_utc_by_default_and_scoped_120_minute_correction():
+    tick = SimpleNamespace(
+        time=1797016385,
+        time_msc=1797016385175,
+    )
+    now = Decimal("1797009185.234787")
+
+    with pytest.raises(MT5QuoteTimeError, match="future-dated"):
+        validate_mt5_quote_time(
+            tick, now_seconds=now, maximum_age_seconds=Decimal("5"),
+        )
+
+    corrected = validate_mt5_quote_time(
+        tick, now_seconds=now, maximum_age_seconds=Decimal("5"),
+        server_offset_minutes=120,
+    )
+    assert corrected.timestamp_seconds == Decimal("1797009185.175")
+    assert corrected.age_seconds == Decimal("0.059787")
+    assert corrected.raw_time_seconds == Decimal("1797016385")
+    assert corrected.raw_time_milliseconds == Decimal("1797016385175")
+    assert corrected.applied_server_offset_minutes == 120
+    with pytest.raises(MT5QuoteTimeError, match="supported UAT correction"):
+        validate_mt5_quote_time(
+            tick, now_seconds=now, maximum_age_seconds=Decimal("5"),
+            server_offset_minutes=60,
+        )
+
+
+def test_uat_offset_seconds_fallback_and_post_normalization_freshness_boundaries():
+    now = Decimal("1797009185.234787")
+    raw_seconds = Decimal("1797016385")
+    accepted_seconds = SimpleNamespace(time=int(raw_seconds), time_msc=0)
+    result = validate_mt5_quote_time(
+        accepted_seconds, now_seconds=now, maximum_age_seconds=Decimal("5"),
+        server_offset_minutes=120,
+    )
+    assert result.age_seconds == Decimal("0.234787")
+
+    exact_boundary = SimpleNamespace(time=1797016374, time_msc=1797016374000)
+    boundary_result = validate_mt5_quote_time(
+        exact_boundary,
+        now_seconds=Decimal("1797009179"),
+        maximum_age_seconds=Decimal("5"),
+        server_offset_minutes=120,
+    )
+    assert boundary_result.age_seconds == Decimal("5")
+
+    for age, expected_reason in ((Decimal("6"), "stale"), (Decimal("-1"), "future-dated")):
+        corrected_tick_seconds = Decimal("1797009185.234787") - age
+        raw_tick_milliseconds = int((corrected_tick_seconds + Decimal("7200")) * 1000)
+        tick = SimpleNamespace(
+            time=raw_tick_milliseconds // 1000,
+            time_msc=raw_tick_milliseconds,
+        )
+        with pytest.raises(MT5QuoteTimeError, match=expected_reason):
+            validate_mt5_quote_time(
+                tick,
+                now_seconds=Decimal("1797009185.234787"),
+                maximum_age_seconds=Decimal("5"),
+                server_offset_minutes=120,
+            )
+
+
+def test_broker_analysis_uses_verified_uat_server_offset_for_shared_quote_snapshot(tmp_path):
+    analysis, provider, binding = _make_analysis(tmp_path)
+    provider.config = replace(
+        provider.config,
+        mt5_uat_tick_timestamp_offset_minutes=120,
+        mt5_uat_tick_timestamp_offset_server="Fictional-Demo",
+    )
+    analysis.provider = provider
+    analysis._clock = lambda: 1797009185.234787
+    binding.tick = SimpleNamespace(
+        bid=2312.4,
+        ask=2312.5,
+        time=1797016385,
+        time_msc=1797016385175,
+    )
+
+    snapshot = analysis.read_snapshot()
+
+    assert snapshot.quote_time == Decimal("1797009185.175")
+    assert snapshot.quote_age_seconds == Decimal("0.059787")
+
+
 def test_snapshot_timestamp_validation_is_independent_of_non_utc_host_timezone(tmp_path, monkeypatch):
     if not hasattr(time, "tzset"):
         pytest.skip("this host runtime does not expose tzset")
@@ -265,6 +351,21 @@ def test_snapshot_rejects_wrong_account_before_exposure_reads(tmp_path):
         analysis.read_snapshot()
     assert "positions_get_all" not in binding.calls
     assert "orders_get" not in binding.calls
+
+
+def test_uat_timestamp_offset_rejects_wrong_verified_server_before_tick_read(tmp_path):
+    analysis, provider, binding = _make_analysis(tmp_path)
+    provider.config = replace(
+        provider.config,
+        mt5_uat_tick_timestamp_offset_minutes=120,
+        mt5_uat_tick_timestamp_offset_server="Fictional-Demo",
+    )
+    analysis.provider = provider
+    binding.server = "Other-Demo-Server"
+
+    with pytest.raises(MT5AnalysisUnavailable, match="server mismatch"):
+        analysis.read_snapshot()
+    assert "symbol_info_tick" not in binding.calls
 
 
 def test_calc_rechecks_identity_after_currency_read(tmp_path):

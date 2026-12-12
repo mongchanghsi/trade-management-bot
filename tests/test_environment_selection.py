@@ -22,6 +22,8 @@ def _base_environment(monkeypatch, environment: str | None) -> None:
         "MT5_TERMINAL_EXE", "MT5_EXPECTED_DATA_PATH", "MT5_EXPECTED_LOGIN",
         "MT5_EXPECTED_SERVER", "MT5_EXPECTED_ACCOUNT_MODE",
         "MT5_EXPECTED_TERMINAL_BUILD", "MT5_EXPECTED_PACKAGE_VERSION",
+        "MT5_UAT_TICK_TIMESTAMP_OFFSET_MINUTES",
+        "MT5_UAT_TICK_TIMESTAMP_OFFSET_SERVER",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -73,6 +75,38 @@ def test_environment_derives_mt5_provider_for_uat_and_prod(monkeypatch, environm
     assert config.provider_mode == "mt5-demo"
     assert config.mt5_expected_login == 12345
     assert config.prod_writes_enabled is False
+    assert config.mt5_uat_tick_timestamp_offset_minutes == 0
+
+
+def test_uat_tick_timestamp_offset_is_bound_to_exact_verified_server(monkeypatch):
+    _base_environment(monkeypatch, "uat")
+    _configure_mt5_identity(monkeypatch)
+    monkeypatch.setenv("MT5_UAT_TICK_TIMESTAMP_OFFSET_MINUTES", "120")
+    monkeypatch.setenv("MT5_UAT_TICK_TIMESTAMP_OFFSET_SERVER", "Fictional-Server")
+
+    config = AppConfig.from_environment()
+
+    assert config.mt5_uat_tick_timestamp_offset_minutes == 120
+    assert config.quote_timestamp_offset_minutes_for_verified_server("Fictional-Server") == 120
+    with pytest.raises(ValueError, match="not bound to the verified server"):
+        config.quote_timestamp_offset_minutes_for_verified_server("Another-Server")
+
+    monkeypatch.setenv("MT5_UAT_TICK_TIMESTAMP_OFFSET_SERVER", "fictional-server")
+    with pytest.raises(ValueError, match="case-sensitive"):
+        AppConfig.from_environment()
+
+
+@pytest.mark.parametrize("environment", ["local", "prod"])
+@pytest.mark.parametrize("configured_offset", ["0", "120"])
+def test_uat_tick_timestamp_offset_is_rejected_outside_uat(monkeypatch, environment, configured_offset):
+    _base_environment(monkeypatch, environment)
+    if environment == "prod":
+        _configure_mt5_identity(monkeypatch)
+    monkeypatch.setenv("MT5_UAT_TICK_TIMESTAMP_OFFSET_MINUTES", configured_offset)
+    monkeypatch.setenv("MT5_UAT_TICK_TIMESTAMP_OFFSET_SERVER", "Fictional-Server")
+
+    with pytest.raises(ValueError, match="valid only in UAT"):
+        AppConfig.from_environment()
 
 
 def test_production_write_opt_in_is_false_by_default_and_only_valid_in_prod(monkeypatch):

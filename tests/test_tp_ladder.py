@@ -166,6 +166,24 @@ def test_batch_assignment_equal_cost_tie_prefers_lower_target_for_lower_ticket()
     assert volumes == (Decimal("0.10"), Decimal("0.10"))
 
 
+def test_constrained_batch_assignment_tie_break_is_stable_for_reversed_input():
+    fixture = mock_fixture()[0]
+    positions = (
+        replace(fixture, ticket=20, volume=Decimal("0.10")),
+        replace(fixture, ticket=10, volume=Decimal("0.10")),
+    )
+    valid_pairs = {10: (0, 1), 20: (0, 1)}
+    first = assign_whole_tickets(
+        positions, (Decimal("50"), Decimal("50")), valid_targets=valid_pairs,
+    )
+    second = assign_whole_tickets(
+        tuple(reversed(positions)), (Decimal("50"), Decimal("50")),
+        valid_targets=valid_pairs,
+    )
+    assert first == second
+    assert first == ((0, 1), (Decimal("0.10"), Decimal("0.10")))
+
+
 @pytest.mark.asyncio
 async def test_settings_default_save_reload_reset_and_invalid_input(tmp_path, capture):
     cfg = config(tmp_path)
@@ -341,9 +359,9 @@ async def test_tp_with_args_batches_whole_tickets_and_keeps_split_snapshot(tmp_p
     assert "SIMULATED BATCH TP ASSIGNMENT PREVIEW" in preview
     assert "Saved split: TP1 50% · TP2 30% · TP3 20%" in preview
     assert "TP1 · 2320 · requested 62.5% (0.21875 lots) · assigned 0.25 lots" in preview
-    assert "Ticket 100102: TP 2325.00 → 2320 · 0.25 lots" in preview
+    assert "Ticket 100102 (entry 2305.00): TP 2325.00 → 2320 · 0.25 lots" in preview
     assert "TP2 · 2330 · requested 37.5% (0.13125 lots) · assigned 0.10 lots" in preview
-    assert "Ticket 100101: TP 2320.00 → 2330 · 0.10 lots" in preview
+    assert "Ticket 100101 (entry 2310.25): TP 2320.00 → 2330 · 0.10 lots" in preview
     assert "Requested split cannot be matched exactly" in preview
     assert "Ticket 100103" not in preview
     assert simulator.calls == []
@@ -364,8 +382,8 @@ async def test_tp_with_args_batches_whole_tickets_and_keeps_split_snapshot(tmp_p
     assert len(handler.confirmed_batch_plans[-1].assignments) == 2
     assert simulator.calls == []
     assert simulator.tp_calls == [(100101, Decimal("2330")), (100102, Decimal("2320"))]
-    assert "Ticket 100101: TP verified 2320.00 → 2330" in capture.messages[-1][0]
-    assert "Ticket 100102: TP verified 2325.00 → 2320" in capture.messages[-1][0]
+    assert "Ticket 100101 (entry 2310.25): TP verified 2320.00 → 2330" in capture.messages[-1][0]
+    assert "Ticket 100102 (entry 2305.00): TP verified 2325.00 → 2320" in capture.messages[-1][0]
     assert simulator._book.get_ticket(100102).take_profit == Decimal("2320")
     assert simulator._book.get_ticket(100101).take_profit == Decimal("2330")
     await dispatch(app, command("/status", update_id=7))
@@ -387,7 +405,7 @@ async def test_confirmed_tp_batch_applies_only_to_fixed_tickets_and_halts_on_unc
     token = markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
     await dispatch(app, callback(f"tp-ladder:confirm-batch:{token}", update_id=2))
     output = capture.messages[-1][0]
-    assert "Ticket 100101: TP uncertain" in output
+    assert "Ticket 100101 (entry 2310.25): TP uncertain" in output
     assert "Ticket 100102: not processed" in output
     assert simulator.tp_calls == [(100101, Decimal("2330"))]
     assert simulator._book.get_ticket(100101).take_profit == Decimal("2330")
@@ -446,12 +464,12 @@ async def test_sell_targets_and_fresh_quote_are_revalidated(tmp_path, capture):
     original = (replace(mock_fixture()[0], direction="SELL", current_price=Decimal("2325")),)
     provider = MockPositionProvider(original)
     app = build_application(cfg, provider)
-    await dispatch(app, command("/tp 2318"))
+    await dispatch(app, command("/tp 2300"))
     preview, markup = capture.messages[-1]
     assert "SIMULATED BATCH TP ASSIGNMENT PREVIEW" in preview
-    assert "Ticket 100101:" in preview
+    assert "Ticket 100101 (entry 2310.25):" in preview
     token = markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1]
-    provider._positions = (replace(original[0], current_price=Decimal("2317")),)
+    provider._positions = (replace(original[0], current_price=Decimal("2299")),)
     await dispatch(app, callback(f"tp-ladder:confirm-batch:{token}", update_id=3))
     assert "confirmation rejected" in capture.messages[-1][0]
     assert app.bot_data["tp_ladder_handler"].confirmed_plans == []

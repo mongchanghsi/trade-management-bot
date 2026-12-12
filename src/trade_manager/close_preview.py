@@ -94,6 +94,7 @@ class TicketPlan:
     skip_reason: str | None
     stop_loss: Decimal | None = None
     take_profit: Decimal | None = None
+    entry_price: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +218,7 @@ def plan_ticket_close(
             planned_volume=planned, planned_percentage=actual_pct,
             remaining_volume=remaining, skip_reason=None,
             stop_loss=position.stop_loss, take_profit=position.take_profit,
+            entry_price=position.entry_price,
         )
     except (ValueError, InvalidOperation, ArithmeticError) as error:
         return _skip(position, requested, requested_pct, str(error))
@@ -231,6 +233,7 @@ def _skip(position: PositionSnapshot, requested: Decimal, requested_pct: Decimal
         planned_volume=None, planned_percentage=None, remaining_volume=None,
         skip_reason=reason,
         stop_loss=position.stop_loss, take_profit=position.take_profit,
+        entry_price=position.entry_price,
     )
 
 
@@ -495,6 +498,15 @@ class ClosePreviewHandler:
                 reason = "BE NOW requires an existing SL under the approved stop policy"
             elif target is None or not target.is_finite() or target <= 0:
                 reason = "requested stop target is invalid"
+            elif action == "set_sl" and (
+                not position.entry_price.is_finite() or position.entry_price <= 0
+            ):
+                reason = "position entry price is unavailable or invalid"
+            elif action == "set_sl" and (
+                (position.direction == "BUY" and target >= position.entry_price)
+                or (position.direction == "SELL" and target <= position.entry_price)
+            ):
+                reason = f"requested SL must be strictly beyond entry price {_fmt(position.entry_price)}"
             elif action == "set_sl" and position.stop_loss is not None and (
                 (position.direction == "BUY" and target < position.stop_loss)
                 or (position.direction == "SELL" and target > position.stop_loss)
@@ -691,7 +703,8 @@ class ClosePreviewHandler:
             for plan, be_plan in zip(plans, be_plans):
                 reason = plan.skip_reason or (be_plan.reason if be_plan and not be_plan.eligible else None)
                 if reason:
-                    reasons.append(f"Ticket {plan.ticket}: skipped — {reason}.")
+                    entry = f", entry {_fmt(plan.entry_price)}" if action == "set_sl" else ""
+                    reasons.append(f"Ticket {plan.ticket}{entry}: skipped — {reason}.")
             detail = "\n" + "\n".join(reasons) if reasons else ""
             await message.reply_text(f"No eligible positions for {ACTION_LABELS[action]}.{detail}")
             return
@@ -781,7 +794,7 @@ class ClosePreviewHandler:
                 query,
                 "SIMULATION invalidated: a previewed position's identity, side, volume, or origin changed. No position was closed."
                 if self.executor is None else
-                "Approval invalidated: a previewed position's identity, side, volume, origin, SL, or TP changed. No request was sent.",
+                "Approval invalidated: a previewed position's identity, side, volume, entry, origin, SL, or TP changed. No request was sent.",
             )
             return
         if self.executor is None and preview.action in {"be_now", "basket_be", "set_sl", "close_30_be", "close_half_be"}:
@@ -1590,6 +1603,7 @@ def _manifest_matches(
         if (position.position_id != plan.position_id or position.symbol != plan.symbol
                 or position.direction != plan.direction or position.volume != plan.volume
                 or position.origin != plan.origin
+                or position.entry_price != plan.entry_price
                 or position.stop_loss != (expected_stops or {}).get(plan.ticket, plan.stop_loss)
                 or position.take_profit != plan.take_profit):
             return False
@@ -1612,6 +1626,7 @@ def _identity_plan(position: PositionSnapshot) -> TicketPlan:
         skip_reason=None,
         stop_loss=position.stop_loss,
         take_profit=position.take_profit,
+        entry_price=position.entry_price,
     )
 
 
@@ -1695,11 +1710,15 @@ def _format_preview(preview: ClosePreview) -> str:
             current_sl = fixture.stop_loss if fixture is not None else close_plan.stop_loss
             if be_plan is None or not be_plan.eligible:
                 reason = be_plan.reason if be_plan is not None else "quote/spec fixture unavailable"
-                lines.append(f"Ticket {close_plan.ticket}: skipped — {reason}.")
+                lines.append(
+                    f"Ticket {close_plan.ticket} ({close_plan.direction}, entry {_fmt(close_plan.entry_price)}): "
+                    f"skipped — {reason}."
+                )
             else:
                 proposed = "unchanged (already at requested SL)" if be_plan.already_protected else _fmt(be_plan.target_price)
                 lines.append(
-                    f"Ticket {close_plan.ticket} ({close_plan.direction}): current SL {_fmt(current_sl)} → proposed SL {proposed}."
+                    f"Ticket {close_plan.ticket} ({close_plan.direction}, entry {_fmt(close_plan.entry_price)}): "
+                    f"current SL {_fmt(current_sl)} → proposed SL {proposed}."
                 )
         elif close_plan.skip_reason:
             lines.append(f"Ticket {close_plan.ticket}: skipped — {close_plan.skip_reason}.")

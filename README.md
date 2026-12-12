@@ -13,6 +13,8 @@ Trade-management-only Telegram application for reviewing and managing existing X
 
 `/status`, `/risk`, and `/calc` are read-only in all environments. Basket/status breakeven and `/calc` distances use price units unless a verified pip-size convention is available. Broker stop-out projection stays unavailable when other exposure or future margin behavior cannot be modeled; the mock margin-call estimate is labeled separately. Local mutation commands use the simulator. UAT supports confirmed `/tp` batch, `/sl`, `/be_now`, and CLOSE ALL/1/3/1/2 through a narrow executor. Basket and compound cost-adjusted BE remain blocked in MT5 mode. Production executor wiring is gated by `TRADE_MANAGER_PROD_WRITES_ENABLED=false` by default. No trading entry, pending order, increase, reversal, signals, dashboard, API, or database.
 
+Explicit `/sl` eligibility is evaluated per ticket: BUY stops must be below entry and SELL stops above entry. `/tp` applies the mirrored rule to each ticket-target pair: BUY targets above entry and SELL targets below entry. Equality is skipped. TP allocation uses only valid pairs; if every requested target cannot receive a ticket, the preview is declined before confirmation or any write. Eligible updates still require the existing Confirm step and broker quote/constraint checks.
+
 ## Technology
 
 Python 3.13, `python-telegram-bot`, optional MetaTrader5 Python integration on Windows, `pytest`, environment variables plus environment-specific `.env`, and local structured log files. Dependency pins and the precise MT5 package/terminal build pairing are release inputs; see [technical specification](docs/TECHNICAL_SPECIFICATION.md).

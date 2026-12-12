@@ -551,7 +551,7 @@ async def test_uat_sl_invalid_stop_and_disabled_writes_are_explicit(tmp_path, mo
     capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
     await dispatch(command("/sl 2400", 1))
     assert "No eligible positions" in capture.messages[-1][0]
-    assert "stop distance" in capture.messages[-1][0].lower()
+    assert "entry price" in capture.messages[-1][0].lower()
     assert binding.sent == []
 
     prod = replace(config, environment="prod", prod_writes_enabled=False)
@@ -603,6 +603,28 @@ def _add_uat_positions(binding, volumes):
         )
         for index, volume in enumerate(volumes, start=1)
     ]
+
+
+def _set_entry_matrix(binding, side, entries, *, quote, initial_sl, initial_tp):
+    kind = binding.POSITION_TYPE_BUY if side == "BUY" else binding.POSITION_TYPE_SELL
+    rows = [
+        replace_raw_position(
+            binding.position,
+            ticket=98765 + index,
+            identifier=45678 + index,
+            type=kind,
+            volume=0.10,
+            price_open=float(entry),
+            price_current=float(quote),
+            sl=float(initial_sl),
+            tp=float(initial_tp),
+        )
+        for index, entry in enumerate(entries)
+    ]
+    binding.position, binding.extra_positions = rows[0], rows[1:]
+    binding.symbol_info_tick = lambda _symbol: SimpleNamespace(
+        bid=float(quote), ask=float(quote) + 0.1, time=1000, time_msc=1000000,
+    )
 
 
 async def _confirm_latest_batch(capture, callback, dispatch):
@@ -762,6 +784,154 @@ async def test_uat_tp_ticket_opened_after_preview_stays_outside_approved_batch(t
     assert {request["position"] for request in binding.sent} == {98765, 98766}
     assert all(request["tp"] == 2320.0 for request in binding.sent)
     assert new_position.tp == 2325.0
+
+
+@pytest.mark.asyncio
+async def test_uat_sl_3780_buy_entry_filter_and_skipped_tickets_receive_no_write(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = executor.config = config
+    executor.provider = provider
+    _set_entry_matrix(binding, "BUY", ("3785", "3790", "3795", "3800", "3780", "3775"),
+                      quote="3790", initial_sl="3700", initial_tp="4000")
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/sl 3780", 1))
+    preview, markup = capture.messages[-1]
+    assert "Ticket 98765 (BUY, entry 3785): current SL 3700 → proposed SL 3780" in preview
+    assert "Ticket 98769 (BUY, entry 3780): skipped" in preview
+    assert "Ticket 98770 (BUY, entry 3775): skipped" in preview
+    assert binding.sent == []
+    confirm = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(confirm, 2))
+    assert {item["position"] for item in binding.sent} == {98765, 98766, 98767, 98768}
+    assert all(item["sl"] == 3780.0 and item["tp"] == 4000.0 for item in binding.sent)
+
+
+@pytest.mark.asyncio
+async def test_uat_sl_3780_sell_mirrors_entry_filter(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = executor.config = config
+    executor.provider = provider
+    _set_entry_matrix(binding, "SELL", ("3775", "3770", "3765", "3760", "3780", "3785"),
+                      quote="3769.9", initial_sl="3900", initial_tp="3500")
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/sl 3780", 1))
+    preview, markup = capture.messages[-1]
+    assert "entry 3780): skipped" in preview and "entry 3785): skipped" in preview
+    assert binding.sent == []
+    confirm = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(confirm, 2))
+    assert {item["position"] for item in binding.sent} == {98765, 98766, 98767, 98768}
+    assert all(item["sl"] == 3780.0 and item["tp"] == 3500.0 for item in binding.sent)
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_assignment_uses_valid_ticket_target_pairs_and_preserves_sl(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = executor.config = config
+    executor.provider = provider
+    _set_entry_matrix(binding, "BUY", ("3770", "3785", "3790", "3795"),
+                      quote="3770", initial_sl="3600", initial_tp="4000")
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/tp 3780 3790", 1))
+    preview, markup = capture.messages[-1]
+    assert "Ticket 98767 (entry 3790.0): TP1: BUY TP targets must be strictly above entry price" in preview
+    assert "Ticket 98768 (entry 3795.0)" in preview
+    assert binding.sent == []
+    confirm = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(confirm, 2))
+    assert {item["position"] for item in binding.sent} == {98765, 98766}
+    assert {item["position"]: item["tp"] for item in binding.sent} == {98765: 3780.0, 98766: 3790.0}
+    assert all(item["sl"] == 3600.0 for item in binding.sent)
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_sell_entry_direction_equality_and_no_valid_coverage(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = executor.config = config
+    executor.provider = provider
+    _set_entry_matrix(binding, "SELL", ("3790", "3780", "3775"),
+                      quote="3790", initial_sl="4000", initial_tp="3500")
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/tp 3780", 1))
+    preview, markup = capture.messages[-1]
+    assert "Ticket 98766 (entry 3780.0): TP1: SELL TP targets must be strictly below entry price" in preview
+    assert "Ticket 98767 (entry 3775.0): TP1: SELL TP targets must be strictly below entry price" in preview
+    assert binding.sent == []
+    confirm = next(button.callback_data for row in markup.inline_keyboard for button in row if button.text == "Confirm")
+    await dispatch(callback(confirm, 2))
+    assert [item["position"] for item in binding.sent] == [98765]
+
+    case_dir = tmp_path / "no-cover"
+    case_dir.mkdir()
+    config, provider, binding, executor, journal = _setup(case_dir)
+    config = replace(config, user_settings_path=case_dir / "settings.json")
+    provider.config = executor.config = config
+    executor.provider = provider
+    _set_entry_matrix(binding, "BUY", ("3785", "3790", "3795"),
+                      quote="3770", initial_sl="3600", initial_tp="4000")
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, _callback, dispatch = _make_updates(app, monkeypatch)
+    await dispatch(command("/tp 3780 3790", 3))
+    assert "cannot cover every requested target" in capture.messages[-1][0]
+    assert "Use fewer targets or different prices" in capture.messages[-1][0]
+    assert binding.sent == []
+
+
+@pytest.mark.asyncio
+async def test_uat_sl_entry_change_after_preview_invalidates_confirmation(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = executor.config = config
+    executor.provider = provider
+    binding.position.price_open = 2320.0
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/sl 2305", 1))
+    confirmation = next(
+        button.callback_data for row in capture.messages[-1][1].inline_keyboard
+        for button in row if button.text == "Confirm"
+    )
+    assert binding.sent == []
+    binding.position.price_open = 2300.0
+    await dispatch(callback(confirmation, 2))
+
+    assert binding.sent == []
+    assert "entry" in capture.messages[-1][0].lower()
+    assert "invalidated" in capture.messages[-1][0].lower()
+    assert "no request was sent" in capture.messages[-1][0].lower()
+
+
+@pytest.mark.asyncio
+async def test_uat_tp_entry_change_after_preview_invalidates_confirmation(tmp_path, monkeypatch):
+    config, provider, binding, executor, journal = _setup(tmp_path)
+    config = replace(config, user_settings_path=tmp_path / "settings.json")
+    provider.config = executor.config = config
+    executor.provider = provider
+    app = build_application(config, provider, recovery_journal=journal, executor=executor)
+    capture, command, callback, dispatch = _make_updates(app, monkeypatch)
+
+    await dispatch(command("/tp 2325", 1))
+    confirmation = next(
+        button.callback_data for row in capture.messages[-1][1].inline_keyboard
+        for button in row if button.text == "Confirm"
+    )
+    assert binding.sent == []
+    binding.position.price_open = 2330.0
+    await dispatch(callback(confirmation, 2))
+
+    assert binding.sent == []
+    assert "entry" in capture.messages[-1][0].lower()
+    assert "rejected" in capture.messages[-1][0].lower()
+    assert "nothing was sent" in capture.messages[-1][0].lower()
 
 
 @pytest.mark.asyncio

@@ -230,6 +230,15 @@ def plan_explicit_stop(
         return _ineligible(fixture.ticket, reason)
     if not target.is_finite() or target <= 0:
         return _ineligible(fixture.ticket, "requested SL price is invalid")
+    if not position.entry_price.is_finite() or position.entry_price <= 0:
+        return _ineligible(fixture.ticket, "position entry price is unavailable or invalid")
+    if (position.direction == "BUY" and target >= position.entry_price) or (
+        position.direction == "SELL" and target <= position.entry_price
+    ):
+        return _ineligible(
+            fixture.ticket,
+            f"requested SL must be strictly beyond entry price {position.entry_price}",
+        )
     units = (target - fixture.price_grid_origin) / fixture.tick_size
     if units != units.to_integral_value():
         return _ineligible(fixture.ticket, "requested SL is not on the configured tick grid")

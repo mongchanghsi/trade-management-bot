@@ -1104,8 +1104,8 @@ async def test_basket_be_rechecks_membership_before_each_stop_dispatch(capture):
 @pytest.mark.asyncio
 async def test_sl_rechecks_membership_before_each_stop_dispatch(capture):
     positions = (
-        position(ticket=11, entry="2300.00", stop="2290.00"),
-        position(ticket=12, entry="2310.00", stop="2300.00"),
+        position(ticket=11, entry="2320.00", stop="2290.00"),
+        position(ticket=12, entry="2330.00", stop="2300.00"),
     )
     provider, simulator, book, be_provider, calculator, _store = make_basket_runtime(positions)
     added = position(ticket=99, entry="2305.00", stop="2295.00")
@@ -1151,16 +1151,16 @@ async def test_basket_be_uses_order_independent_minimum_search_bound(capture):
 @pytest.mark.asyncio
 async def test_sl_shared_price_previews_confirms_and_leaves_tp_unchanged(capture):
     positions = (
-        position(ticket=11, entry="2300.00", stop="2290.00"),
-        position(ticket=12, entry="2310.00", stop="2300.00"),
+        position(ticket=11, entry="2320.00", stop="2290.00"),
+        position(ticket=12, entry="2330.00", stop="2300.00"),
     )
     provider, simulator, book, be_provider, calculator, _store = make_basket_runtime(positions)
     app = make_app(provider, FakeClock(), simulator, breakeven_provider=be_provider, profit_calculator=calculator)
     await dispatch(app, command_update("/sl 2315.00"))
     preview = capture.messages[-1][0]
     assert "Shared requested SL: 2315" in preview
-    assert "Ticket 11 (BUY): current SL 2290 → proposed SL 2315" in preview
-    assert "Ticket 12 (BUY): current SL 2300 → proposed SL 2315" in preview
+    assert "Ticket 11 (BUY, entry 2320): current SL 2290 → proposed SL 2315" in preview
+    assert "Ticket 12 (BUY, entry 2330): current SL 2300 → proposed SL 2315" in preview
     assert simulator.stop_calls == []
     await dispatch(app, callback_update(confirm_data(capture)))
     assert simulator.stop_calls == [(11, Decimal("2315.00")), (12, Decimal("2315.00"))]
@@ -1171,14 +1171,14 @@ async def test_sl_shared_price_previews_confirms_and_leaves_tp_unchanged(capture
 @pytest.mark.asyncio
 async def test_sl_skips_ticket_when_requested_price_would_loosen_existing_stop(capture):
     positions = (
-        position(ticket=11, entry="2300.00", stop="2318.00"),
-        position(ticket=12, entry="2310.00", stop="2300.00"),
+        position(ticket=11, entry="2320.00", stop="2318.00"),
+        position(ticket=12, entry="2330.00", stop="2300.00"),
     )
     provider, simulator, book, be_provider, calculator, _store = make_basket_runtime(positions)
     app = make_app(provider, FakeClock(), simulator, breakeven_provider=be_provider, profit_calculator=calculator)
     await dispatch(app, command_update("/sl 2315.00"))
     preview = capture.messages[-1][0]
-    assert "Ticket 11: skipped — requested SL would loosen existing stop" in preview
+    assert "Ticket 11 (BUY, entry 2320): skipped — requested SL would loosen existing stop" in preview
     await dispatch(app, callback_update(confirm_data(capture)))
     assert simulator.stop_calls == [(12, Decimal("2315.00"))]
     assert book.get_ticket(11).stop_loss == Decimal("2318.00")
@@ -1192,7 +1192,7 @@ async def test_sl_skips_ticket_when_requested_price_would_loosen_existing_stop(c
 async def test_sl_invalid_or_stale_preview_has_ticket_reason_and_no_confirmation(
     capture, target, stale, reason,
 ):
-    positions = (position(ticket=11, entry="2300.00", stop="2290.00"),)
+    positions = (position(ticket=11, entry="2420.00", stop="2290.00"),)
     provider, simulator, _book, be_provider, calculator, store = make_basket_runtime(positions)
     if stale:
         fixture = store.read(11)
@@ -1208,7 +1208,7 @@ async def test_sl_invalid_or_stale_preview_has_ticket_reason_and_no_confirmation
 
 @pytest.mark.asyncio
 async def test_sl_confirmation_rejects_changed_basket_membership(capture):
-    positions = (position(ticket=11, entry="2300.00", stop="2290.00"),)
+    positions = (position(ticket=11, entry="2320.00", stop="2290.00"),)
     provider, simulator, book, be_provider, calculator, _store = make_basket_runtime(positions)
     app = make_app(provider, FakeClock(), simulator, breakeven_provider=be_provider, profit_calculator=calculator)
     await dispatch(app, command_update("/sl 2315.00"))
@@ -1234,7 +1234,7 @@ async def test_sl_rejects_mixed_side_basket_before_preview(capture):
 
 @pytest.mark.asyncio
 async def test_sl_confirmation_rejects_changed_stop_state(capture):
-    positions = (position(ticket=11, entry="2300.00", stop="2290.00"),)
+    positions = (position(ticket=11, entry="2320.00", stop="2290.00"),)
     provider, simulator, book, be_provider, calculator, _store = make_basket_runtime(positions)
     app = make_app(provider, FakeClock(), simulator, breakeven_provider=be_provider, profit_calculator=calculator)
     await dispatch(app, command_update("/sl 2315.00"))

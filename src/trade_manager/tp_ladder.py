@@ -142,12 +142,14 @@ class BatchTicketPlan:
     origin: str
     target_index: int
     target: Decimal
+    entry_price: Decimal
 
 
 @dataclass(frozen=True, slots=True)
 class BatchIneligible:
     ticket: int
     reason: str
+    entry_price: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -546,41 +548,49 @@ class TPLadderHandler:
             self._wizards.pop((user_id, chat_id), None)
             await message.reply_text(f"Batch TP preview declined: {error}. No plan was created.")
             return
-        for position in eligible:
-            try:
-                _validate_targets(position, targets)
-            except ValueError as error:
-                self._wizards.pop((user_id, chat_id), None)
-                await message.reply_text(
-                    f"Batch TP preview declined for ticket {position.ticket}: {error}. No plan was created."
-                )
-                return
         weights = _target_weights(len(targets), split)
-        if self.executor is not None:
-            target_indexes, _ = assign_whole_tickets(eligible, weights)
-            invalid = None
-            try:
-                for position, target_index in zip(eligible, target_indexes):
-                    reason = self.executor.validate_take_profit_context(
-                        position.symbol, position.direction, targets[target_index],
-                    )
-                    if reason:
-                        invalid = (position.ticket, reason)
-                        break
-            except PositionProviderUnavailable as error:
-                self._wizards.pop((user_id, chat_id), None)
-                await message.reply_text(_tp_quote_unavailable_text(error, stage="preview"))
-                return
-            if invalid is not None:
-                await message.reply_text(
-                    f"Batch TP preview declined: ticket {invalid[0]} target violates broker tick, stop, or freeze constraints."
-                )
-                return
+        valid_targets: dict[int, tuple[int, ...]] = {}
+        pair_reasons: dict[int, list[str]] = {}
+        for position in eligible:
+            allowed: list[int] = []
+            for target_index, target in enumerate(targets):
+                try:
+                    _validate_targets(position, (target,), require_entry=True)
+                    if self.executor is not None:
+                        reason = self.executor.validate_take_profit_context(
+                            position.symbol, position.direction, target,
+                        )
+                        if reason:
+                            raise ValueError(reason)
+                    allowed.append(target_index)
+                except PositionProviderUnavailable as error:
+                    self._wizards.pop((user_id, chat_id), None)
+                    await message.reply_text(_tp_quote_unavailable_text(error, stage="preview"))
+                    return
+                except ValueError as error:
+                    pair_reasons.setdefault(position.ticket, []).append(f"TP{target_index + 1}: {error}")
+            if allowed:
+                valid_targets[position.ticket] = tuple(allowed)
+            else:
+                ineligible = (*ineligible, BatchIneligible(
+                    position.ticket,
+                    "; ".join(pair_reasons.get(position.ticket, ("no target is valid for this entry price",))),
+                    position.entry_price,
+                ))
+        eligible = tuple(position for position in eligible if position.ticket in valid_targets)
+        if not eligible:
+            self._wizards.pop((user_id, chat_id), None)
+            await message.reply_text(_no_eligible_text(tuple(ineligible)))
+            return
         try:
-            target_indexes, assigned_volumes = assign_whole_tickets(eligible, weights)
+            target_indexes, assigned_volumes = assign_whole_tickets(
+                eligible, weights, valid_targets=valid_targets,
+            )
         except ValueError as error:
             self._wizards.pop((user_id, chat_id), None)
-            await message.reply_text(f"Batch TP preview declined: {error}. No plan was created.")
+            await message.reply_text(
+                f"Batch TP preview declined: {error}. Use fewer targets or different prices; no writes were sent."
+            )
             return
 
         total_volume = sum((position.volume for position in eligible), Decimal("0"))
@@ -597,6 +607,7 @@ class TPLadderHandler:
                 origin=position.origin,
                 target_index=target_index,
                 target=targets[target_index],
+                entry_price=position.entry_price,
             )
             for position, target_index in zip(eligible, target_indexes)
         )
@@ -627,6 +638,7 @@ class TPLadderHandler:
                 "Batch TP preview is too large to display safely. Reduce the number of eligible tickets and request a fresh preview."
             )
             return
+        total = preview.total_volume
         await message.reply_text(preview_text, reply_markup=_batch_plan_keyboard(token))
 
     async def _batch_side_selected(self, update: Update, data: str) -> None:
@@ -678,7 +690,8 @@ class TPLadderHandler:
             return
         except Exception:
             await query.message.reply_text(
-                "Batch TP confirmation rejected: a previewed ticket, volume, current TP, or quote changed. Nothing was sent. Send /tp for a fresh preview."
+                "Batch TP confirmation rejected: a previewed ticket, side, volume, entry, SL, TP, or quote changed. "
+                "Nothing was sent. Send /tp for a fresh preview."
             )
             return
         if len({p.direction for p in positions if p.direction in {"BUY", "SELL"}}) > 1:
@@ -712,6 +725,7 @@ class TPLadderHandler:
                 origin=by_ticket[item.ticket].origin, requested_volume=None,
                 requested_percentage=Decimal("0"), planned_volume=None,
                 planned_percentage=None, remaining_volume=item.volume, skip_reason=None,
+                entry_price=item.entry_price,
             )
             for item in preview.assignments
         )
@@ -755,17 +769,17 @@ class TPLadderHandler:
             if receipt is not None and receipt.kind == "success" and identity_matches and observed is not None and observed.take_profit == assignment.target:
                 state, evidence = "VERIFIED", "fresh simulated state confirms assigned TP and preserves SL and volume"
                 rows.append(
-                    f"Ticket {assignment.ticket}: TP verified {_display_level(current.take_profit)} → "
+                    f"Ticket {assignment.ticket} (entry {_fmt(current.entry_price)}): TP verified {_display_level(current.take_profit)} → "
                     f"{_fmt(assignment.target)} ({_fmt(assignment.volume)} lots)."
                 )
             elif receipt is not None and receipt.kind == "rejected" and identity_matches and observed is not None and (
                 observed.take_profit == current.take_profit
             ):
                 state, evidence = "REJECTED", receipt.detail + "; fresh fixture confirms TP unchanged"
-                rows.append(f"Ticket {assignment.ticket}: TP rejected; current TP verified unchanged.")
+                rows.append(f"Ticket {assignment.ticket} (entry {_fmt(current.entry_price)}): TP rejected; current TP verified unchanged.")
             else:
                 state, evidence = "UNRESOLVED", "simulated TP result or fresh verification is uncertain"
-                rows.append(f"Ticket {assignment.ticket}: TP uncertain; batch halted. Do not retry before reconciliation.")
+                rows.append(f"Ticket {assignment.ticket} (entry {_fmt(current.entry_price)}): TP uncertain; batch halted. Do not retry before reconciliation.")
                 unresolved = True
             try:
                 self.recovery_journal.record_be(
@@ -810,6 +824,7 @@ class TPLadderHandler:
             requested_volume=None, requested_percentage=Decimal("0"),
             planned_volume=None, planned_percentage=None, remaining_volume=item.volume,
             skip_reason=None, stop_loss=item.stop_loss, take_profit=item.take_profit,
+            entry_price=item.entry_price,
         ) for assignment in preview.assignments for item in (by_ticket[assignment.ticket],))
         try:
             self.recovery_journal.prepare(
@@ -838,13 +853,13 @@ class TPLadderHandler:
                     pass
             if receipt is not None and receipt.kind == "verified":
                 rows.append(
-                    f"Ticket {assignment.ticket}: TP VERIFIED {current.take_profit} → {assignment.target}; "
+                    f"Ticket {assignment.ticket} (entry {_fmt(current.entry_price)}): TP VERIFIED {current.take_profit} → {assignment.target}; "
                     f"SL {current.stop_loss} unchanged; {current.volume} lots."
                 )
             elif receipt is not None and receipt.kind == "rejected":
-                rows.append(f"Ticket {assignment.ticket}: TP REJECTED — {receipt.reason}; no retry sent.")
+                rows.append(f"Ticket {assignment.ticket} (entry {_fmt(current.entry_price)}): TP REJECTED — {receipt.reason}; no retry sent.")
             else:
-                rows.append(f"Ticket {assignment.ticket}: TP UNCERTAIN — no retry; reconciliation required.")
+                rows.append(f"Ticket {assignment.ticket} (entry {_fmt(current.entry_price)}): TP UNCERTAIN — no retry; reconciliation required.")
                 unresolved = True
             if unresolved:
                 for later in preview.assignments[index + 1:]:
@@ -1022,12 +1037,15 @@ class TPLadderHandler:
 def assign_whole_tickets(
     positions: tuple[PositionSnapshot, ...],
     split: tuple[int | Decimal, ...],
+    *, valid_targets: dict[int, tuple[int, ...]] | None = None,
 ) -> tuple[tuple[int, ...], tuple[Decimal, ...]]:
     """Assign every ticket to one nonempty target group with deterministic L1 minimization."""
 
     if not positions:
         raise ValueError("no eligible tickets are available for assignment")
     if not split or len(split) > len(positions):
+        if valid_targets is not None:
+            raise ValueError("valid ticket-to-target pairs cannot cover every requested target")
         raise ValueError("each target needs at least one eligible ticket")
     try:
         weights = tuple(Decimal(value) for value in split)
@@ -1048,7 +1066,10 @@ def assign_whole_tickets(
     for position in ordered:
         next_states: dict[tuple[tuple[Decimal, ...], int], tuple[int, ...]] = {}
         for (volumes, mask), assigned in states.items():
-            for target_index in range(target_count):
+            allowed = (valid_targets or {}).get(position.ticket, tuple(range(target_count)))
+            for target_index in allowed:
+                if target_index < 0 or target_index >= target_count:
+                    raise ValueError("valid ticket-to-target map is invalid")
                 updated = list(volumes)
                 updated[target_index] += position.volume
                 state = (tuple(updated), mask | (1 << target_index))
@@ -1074,7 +1095,8 @@ def assign_whole_tickets(
         key = (difference, assignment)
         if best_key is None or key < best_key:
             best_key, best_assignment, best_volumes = key, assignment, volumes
-    assert best_assignment is not None and best_volumes is not None
+    if best_assignment is None or best_volumes is None:
+        raise ValueError("valid ticket-to-target pairs cannot cover every requested target")
     return best_assignment, best_volumes
 
 
@@ -1177,12 +1199,14 @@ def _revalidate_batch(
             or position.take_profit != assignment.current_take_profit
             or position.stop_loss != assignment.current_stop_loss
             or position.origin != assignment.origin
+            or position.entry_price != assignment.entry_price
             or assignment.target != preview.targets[assignment.target_index]
         ):
             raise ValueError("approved ticket state changed")
         if not _on_grid(position.volume, rules.step, rules.grid_origin):
             raise ValueError("approved ticket volume is no longer valid")
         _validate_targets(position, preview.targets)
+        _validate_targets(position, (assignment.target,), require_entry=True)
 
 
 def _format_batch_preview(preview: BatchTPPreview) -> str:
@@ -1214,7 +1238,7 @@ def _format_batch_preview(preview: BatchTPPreview) -> str:
             lines.append("EMPTY — no tickets assigned.")
         for item in group:
             lines.append(
-                f"Ticket {item.ticket}: TP {_display_level(item.current_take_profit)} → "
+                f"Ticket {item.ticket} (entry {_fmt(item.entry_price)}): TP {_display_level(item.current_take_profit)} → "
                 f"{_fmt(item.target)} · {_fmt(item.volume)} lots · {item.origin} origin · "
                 f"SL {_display_level(item.current_stop_loss)} unchanged"
             )
@@ -1223,7 +1247,11 @@ def _format_batch_preview(preview: BatchTPPreview) -> str:
     lines.append("\nRequested split matched exactly." if exact_split else "\nRequested split cannot be matched exactly with whole tickets.")
     if preview.ineligible:
         lines.append("\nIneligible tickets:")
-        lines.extend(f"Ticket {item.ticket}: {item.reason}." for item in preview.ineligible)
+        lines.extend(
+            f"Ticket {item.ticket} (entry {_fmt(item.entry_price)}): {item.reason}."
+            if item.entry_price is not None else f"Ticket {item.ticket}: {item.reason}."
+            for item in preview.ineligible
+        )
     lines.append(
         "\nConfirm to simulate this batch plan. No TP will be changed and no positions will be closed."
         if preview.environment in {"local", "local-mock"}
@@ -1234,7 +1262,11 @@ def _format_batch_preview(preview: BatchTPPreview) -> str:
 
 def _no_eligible_text(ineligible: tuple[BatchIneligible, ...]) -> str:
     lines = ["Batch TP preview declined: no eligible tickets for this side."]
-    lines.extend(f"Ticket {item.ticket}: {item.reason}." for item in ineligible)
+    lines.extend(
+        f"Ticket {item.ticket} (entry {_fmt(item.entry_price)}): {item.reason}."
+        if item.entry_price is not None else f"Ticket {item.ticket}: {item.reason}."
+        for item in ineligible
+    )
     return "\n".join(lines)
 
 
@@ -1332,18 +1364,32 @@ def _parse_three_targets(values: list[str]) -> tuple[Decimal, Decimal, Decimal] 
     return targets[0], targets[1], targets[2]
 
 
-def _validate_targets(position: PositionSnapshot, targets: tuple[Decimal, ...] | None) -> None:
+def _validate_targets(
+    position: PositionSnapshot,
+    targets: tuple[Decimal, ...] | None,
+    *,
+    require_entry: bool = False,
+) -> None:
     if targets is None:
         raise ValueError("at least one target price is required")
     quote = position.current_price
-    if not quote.is_finite() or quote <= 0:
+    if quote is None or not quote.is_finite() or quote <= 0:
         raise ValueError("fresh quote is invalid")
+    if require_entry and (
+        position.entry_price is None or not position.entry_price.is_finite()
+        or position.entry_price <= 0
+    ):
+        raise ValueError("position entry price is unavailable or invalid")
     if position.direction == "BUY":
         if any(target <= quote for target in targets):
             raise ValueError("BUY targets must be above the fresh quote")
+        if require_entry and any(target <= position.entry_price for target in targets):
+            raise ValueError(f"BUY TP targets must be strictly above entry price {_fmt(position.entry_price)}")
     elif position.direction == "SELL":
         if any(target >= quote for target in targets):
             raise ValueError("SELL targets must be below the fresh quote")
+        if require_entry and any(target >= position.entry_price for target in targets):
+            raise ValueError(f"SELL TP targets must be strictly below entry price {_fmt(position.entry_price)}")
     else:
         raise ValueError("selected position side is invalid")
 
